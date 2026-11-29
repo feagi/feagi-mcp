@@ -386,3 +386,30 @@ def test_same_direction_duplicate_name_is_flagged() -> None:
     doc = _doc()
     doc["ports"] = [_port_row("hub", "in"), _port_row("hub", "in")]
     assert any("listed twice" in p for p in validate_author_fields(doc))
+
+
+@pytest.mark.parametrize(
+    "direction",
+    [None, "sideways"],
+    ids=["missing", "invalid"],
+)
+def test_port_dir_required(direction: str | None) -> None:
+    """A port dir is required and must be "in" or "out" (same rule as Composer).
+
+    Two rows with the same name and no usable dir must not be treated as a
+    duplicate under a missing direction.
+    """
+    doc = _doc()
+    row = doc["ports"][0]
+    if direction is None:
+        del row["dir"]
+    else:
+        row["dir"] = direction
+    doc["ports"] = [row, dict(row)]
+    errors = validate_author_fields(doc)
+    needle = (
+        'dir: is required and must be "in" or "out": it says which side of the block the port is'
+    )
+    assert any(f"ports[0].{needle}" in p for p in errors), errors
+    assert any(f"ports[1].{needle}" in p for p in errors), errors
+    assert not any("listed twice" in p for p in errors)

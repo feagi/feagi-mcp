@@ -3,9 +3,16 @@
 An agent can stay registered while its sensor data stops arriving. FEAGI exposes no
 per-agent sensory frame counter on the paths used here, so attribution uses the agent's
 device registration (which unit owns which IPU area) plus two sensor-snapshot reads taken
-a short window apart. An agent that declares sensory capability is flagged ``feed_stalled``
-when none of its IPU areas carries data in either read; ``feed_partial`` (a warning) lists the
-silent IPUs of an agent whose other IPUs are live.
+a short window apart. Each read is one burst: the snapshot lists only areas whose decoded
+voxels were non-empty on that burst, and an empty burst does not replace the previous one.
+
+An agent that declares sensory capability is flagged ``feed_stalled`` when none of its IPU
+areas carries data in either read. ``feed_partial`` (a warning) lists silent IPUs of an agent
+whose other IPUs are live, but only those whose area record says ``sensory_hold_last_frame``
+is true. That flag is how FEAGI marks an input expected to occupy the next burst (a missed
+frame is re-injected once). When it is false the area is a frame or event input: no change
+encodes as no voxels, so two bursts of silence are not evidence the feed stopped. A record
+that does not state the flag stays in the warning.
 
 The one home of this logic: ``get_feagi_link_health`` and ``check_live_state_drift`` both
 call :func:`gather_feed_stalled`.
@@ -40,6 +47,17 @@ def snapshot_active_areas(snapshot: Any) -> set[str]:
 def _is_sensory(agent_data: dict[str, Any]) -> bool:
     caps = agent_data.get("capabilities")
     return isinstance(caps, dict) and bool(caps.get("sensory") or caps.get("send_sensor_data"))
+
+
+def _silence_is_expected(area: dict[str, Any]) -> bool:
+    """True only when the area record says it does not hold its last frame.
+
+    ``sensory_hold_last_frame`` on the detailed area list is the effective value
+    (stored property, or the sensory-unit default). False means a frame or event
+    input, which encodes "nothing this burst" as no voxels. Anything else,
+    including a missing key, is not that statement.
+    """
+    return area.get("sensory_hold_last_frame") is False
 
 
 def feed_stalled_findings(
@@ -80,6 +98,11 @@ def feed_stalled_findings(
         if not silent:
             continue
         if len(silent) < len(owned):
+            # Other IPUs of this agent were in a snapshot, so the agent is sending.
+            # Areas that do not hold a frame are quiet on bursts with no event.
+            stalled = [a for a in silent if not _silence_is_expected(a)]
+            if not stalled:
+                continue
             findings.append(
                 {
                     "check": "feed_partial",
@@ -88,13 +111,14 @@ def feed_stalled_findings(
                     "agent_name": agent_data.get("agent_name"),
                     "silent_ipu_areas": [
                         {"cortical_id": a["cortical_id"], "cortical_name": a.get("cortical_name")}
-                        for a in silent
+                        for a in stalled
                     ],
                     "live_ipu_count": len(owned) - len(silent),
                     "window_s": FEED_WINDOW_S,
-                    "message": "Some IPU areas of this sensory agent carried no data in two "
-                    "snapshot reads while its other IPUs did. A change-only IPU can be quiet "
-                    "legitimately; otherwise its feed may have stopped.",
+                    "message": "Some IPU areas that hold their last sensory frame carried no "
+                    "data in two snapshot reads while this agent's other IPUs did. A held "
+                    "frame only bridges one missed burst, so the feed has likely stopped, "
+                    "unless that input sends less often than the read window.",
                     "restore": None,
                 }
             )

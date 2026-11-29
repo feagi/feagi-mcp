@@ -1,6 +1,6 @@
 {
  "format": "nrs.port_fit_datasheet_fixture/1",
- "note": "Shared fixture for the optional port fit fields body_role, size_rule and precision, checked identically by the datasheet validators in feagi-mcp, nrs-composer and feagi-desktop. Each case is a datasheet author document. A per_role size rule over joints_used or joints_required needs a non-empty body set of that name. valid=false means a validator must refuse it with an error whose path or text contains error_path. Single home: nrs-embodiments/schemas; byte-equal copies in the three repos.",
+ "note": "Shared fixture for the optional port fit fields body_role, size_rule and precision, checked identically by the datasheet validators in feagi-mcp, nrs-composer and feagi-desktop. Each case is a datasheet author document. A per_role size rule over joints_used or joints_required needs a non-empty body set of that name. An out port with a per_role size rule and no body is a motor-driving block and is refused with the publish message. valid=false means a validator must refuse it with an error whose path or text contains error_path. Single home: nrs-embodiments/schemas; byte-equal copies in the three repos.",
  "cases": [
   {
    "name": "valid_no_fit_fields_unchanged",
@@ -8,7 +8,8 @@
     "format": "feagi.datasheet/1",
     "ports": [
      {
-      "name": "p_in"
+      "name": "p_in",
+      "dir": "in"
      }
     ]
    },
@@ -22,6 +23,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm.elbow_bend"
      }
     ]
@@ -36,6 +38,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints"
      }
     ]
@@ -50,6 +53,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": 2,
        "y": 1,
@@ -68,6 +72,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -101,6 +106,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm.elbow_bend",
       "size_rule": {
        "x": 1,
@@ -134,6 +140,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm.wrist_flexion",
       "size_rule": {
        "x": 1,
@@ -156,6 +163,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": 1.5,
        "source": "measured"
@@ -173,6 +181,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": 2,
        "source": "default"
@@ -190,6 +199,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": 1,
@@ -227,6 +237,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm.not_a_role"
      }
     ]
@@ -241,6 +252,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": 5
      }
     ]
@@ -255,6 +267,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "tool_position"
      }
     ]
@@ -269,6 +282,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": null
      }
     ]
@@ -283,6 +297,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": "2*joints_used",
        "y": 1,
@@ -301,6 +316,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": "2*joints_used",
        "y": "joints_used+1",
@@ -319,6 +335,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": "2*joints_used"
      }
     ]
@@ -333,6 +350,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": [
        1,
        1,
@@ -351,6 +369,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": null
      }
     ]
@@ -365,6 +384,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": 1,
        "y": 1
@@ -382,6 +402,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": 1,
        "y": 1,
@@ -401,6 +422,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": 0,
        "y": 1,
@@ -419,6 +441,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": 1,
        "y": -3,
@@ -437,6 +460,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": 1,
        "y": 1,
@@ -455,6 +479,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": 2.0,
        "y": 1,
@@ -473,6 +498,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": true,
        "y": 1,
@@ -491,6 +517,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": 1,
        "y": "4",
@@ -509,6 +536,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "size_rule": {
        "x": {
         "per_role": "joints_used",
@@ -530,6 +558,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -552,6 +581,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -574,6 +604,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -596,6 +627,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -618,6 +650,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -641,6 +674,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -662,6 +696,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": 0,
        "source": "measured"
@@ -679,6 +714,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": -1,
        "source": "measured"
@@ -696,6 +732,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": "1.5",
        "source": "measured"
@@ -713,6 +750,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": true,
        "source": "default"
@@ -730,6 +768,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": 1,
        "source": "guessed"
@@ -747,6 +786,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": 1
       }
@@ -763,6 +803,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": {
        "deg_per_bin": 1,
        "source": "default",
@@ -781,6 +822,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": 1.5
      }
     ]
@@ -795,6 +837,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "precision": null
      }
     ]
@@ -809,6 +852,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -831,6 +875,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -862,6 +907,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": 1,
@@ -892,6 +938,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": 1,
@@ -923,6 +970,7 @@
     "ports": [
      {
       "name": "p_in",
+      "dir": "in",
       "body_role": "arm_joints",
       "size_rule": {
        "x": {
@@ -945,6 +993,73 @@
    },
    "valid": true,
    "error_path": null
+  },
+  {
+   "name": "invalid_motor_driving_out_per_role_without_body",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_out",
+      "dir": "out",
+      "body_role": "arm_joints",
+      "size_rule": {
+       "x": {
+        "per_role": "joints_used",
+        "cells_each": 2
+       },
+       "y": 1,
+       "z": 1
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "This brain block moves a robot. Add its body description before publishing."
+  },
+  {
+   "name": "valid_motor_driving_out_per_role_with_body",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_out",
+      "dir": "out",
+      "body_role": "arm_joints",
+      "size_rule": {
+       "x": {
+        "per_role": "joints_used",
+        "cells_each": 2
+       },
+       "y": 1,
+       "z": 1
+      }
+     }
+    ],
+    "body": {
+     "format": "nrs.body/1",
+     "roles_version": "1.0",
+     "family": "serial_arm",
+     "joints_used": [
+      "arm.elbow_bend"
+     ]
+    }
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "invalid_port_missing_dir",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in"
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].dir"
   }
  ]
 }

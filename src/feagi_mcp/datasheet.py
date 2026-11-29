@@ -98,6 +98,8 @@ AUTHOR_PORT_KEYS = frozenset({"name", "dir", *MANDATORY_PORT_KEYS, *_OPTIONAL_PO
 #: Port fit fields: extracted at publish, never typed; accepted when present and
 #: checked by ``_validate_port_fit``.
 PORT_FIT_KEYS = ("body_role", "size_rule", "precision")
+#: A datasheet with an out per-role port and no body. Composer uses the same sentence.
+MOTOR_BODY_REQUIRED = "This brain block moves a robot. Add its body description before publishing."
 SIZE_AXES = ("x", "y", "z")
 SIZE_PER_ROLE_SETS = ("joints_used", "joints_required", "gripper")
 PRECISION_SOURCES = ("measured", "default")
@@ -184,8 +186,9 @@ def validate_author_fields(doc: Any) -> list[str]:
     """Return problems in the author and measured fields of a datasheet draft (empty = valid).
 
     Mirrors the ``feagi.datasheet/1`` contract: enums, text and list caps, document size, and
-    unknown keys. Generated fields (``level``, ``burst`` and per port ``area_id``, ``dir``,
+    unknown keys. Generated fields (``level``, ``burst`` and per port ``area_id``,
     ``shape``, ``drive``, ``latency_bursts``) are ignored, not validated and not an error.
+    Every port ``dir`` is required and must be ``"in"`` or ``"out"``.
     Structural agreement with the release artifact is checked by Composer, not here.
     """
     out: list[str] = []
@@ -210,14 +213,17 @@ def validate_author_fields(doc: Any) -> list[str]:
         for i, port in enumerate(_check_list(doc["ports"], "ports", MAX_PORTS, out)):
             _validate_port(port, f"ports[{i}]", out)
             if isinstance(port, dict) and isinstance(port.get("name"), str):
-                # Port identity is (dir, name): a both-way port is two rows, one per direction.
-                key = (port.get("dir"), port["name"])
-                if key in seen:
-                    out.append(
-                        f"ports[{i}].name: {port['name']!r} is listed twice under "
-                        f"dir {port.get('dir')!r}"
-                    )
-                seen.add(key)
+                # Port identity is (dir, name). _validate_port already rejected a
+                # missing or invalid dir, so this path only sees "in" or "out".
+                direction = port.get("dir")
+                if direction in PORT_DIR_ENUM:
+                    key = (direction, port["name"])
+                    if key in seen:
+                        out.append(
+                            f"ports[{i}].name: {port['name']!r} is listed twice under "
+                            f"dir {direction!r}"
+                        )
+                    seen.add(key)
 
     if "host_requirements" in doc:
         for i, item in enumerate(
@@ -290,8 +296,31 @@ def validate_author_fields(doc: Any) -> list[str]:
     if doc.get("body") is not None:
         _validate_body(doc["body"], out)
     if isinstance(doc.get("ports"), list):
-        _check_per_role_sets(doc["ports"][:MAX_PORTS], doc.get("body"), out)
+        ports = doc["ports"][:MAX_PORTS]
+        _check_per_role_sets(ports, doc.get("body"), out)
+        _check_motor_body(ports, doc.get("body"), out)
     return out
+
+
+def _out_per_role(port: Any) -> bool:
+    """An output port whose size rule is per-role: the block that moves the robot."""
+    if not isinstance(port, dict) or port.get("dir") != "out":
+        return False
+    rule = port.get("size_rule")
+    if not isinstance(rule, dict):
+        return False
+    return any(isinstance(rule.get(axis), dict) and "per_role" in rule[axis] for axis in SIZE_AXES)
+
+
+def _check_motor_body(ports: list[Any], body: Any, out: list[str]) -> None:
+    """An out per-role port needs ``body``. Composer cannot see the author's tick.
+
+    ``body`` present as an object is enough here; ``_validate_body`` checks its shape.
+    """
+    if isinstance(body, dict):
+        return
+    if any(_out_per_role(port) for port in ports):
+        out.append(MOTOR_BODY_REQUIRED)
 
 
 def _check_per_role_sets(ports: list[Any], body: Any, out: list[str]) -> None:
@@ -412,8 +441,11 @@ def _validate_port(port: Any, where: str, out: list[str]) -> None:
         out.append(f"{where}.name: required, the port's area name")
     elif len(name) > MAX_TEXT_CHARS:
         out.append(f"{where}.name: exceeds {MAX_TEXT_CHARS} chars")
-    if "dir" in port and port["dir"] not in PORT_DIR_ENUM:
-        out.append(f"{where}.dir: must be one of {list(PORT_DIR_ENUM)}")
+    if port.get("dir") not in PORT_DIR_ENUM:
+        out.append(
+            f'{where}.dir: is required and must be "in" or "out": '
+            "it says which side of the block the port is"
+        )
     for key in _PORT_TEXT_KEYS:
         if key in port:
             _check_text(port[key], f"{where}.{key}", out)
