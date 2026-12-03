@@ -152,10 +152,10 @@ Full method: [behavior-design.md](behavior-design.md).
   per area, silent bursts included, subscribed on first read (window = `bursts` asked for,
   max 2000 per read), released after. FEAGI keeps one subscription per area and DELETE removes
   it outright; two recorders on one area in separate processes can drop each other's.
-- **A held stimulus is a post loop, not a counter-gated loop.** A post merges into the next
-  burst's fire queue and the pending queue dedupes and drains every burst, so
-  `hold_stimulus` posts twice per burst on a wall-clock schedule and trusts the ledger
-  (`landed`) instead of counting posts. A counter poll plus post per burst loses bursts at 200 Hz.
+- **A held stimulus belongs inside the burst loop.** Posting from a client, on a wall-clock
+  schedule or by polling the burst counter, loses or doubles bursts at high burst rates.
+  `hold_stimulus` therefore starts one bounded repeating stimulus schedule that FEAGI fires and
+  ends itself; read what fired with `record_spikes`.
 - **FEAGI does not report burst duration or missed bursts.** `avg_burst_time_ms` is hard-coded
   0.0 and `actual_frequency_hz` echoes the target. `get_runtime_metrics(measure_s=...)` compares
   the burst counter with the wall clock; one 1 s sample on a live 200 Hz run read 183 bursts

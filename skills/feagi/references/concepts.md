@@ -40,7 +40,7 @@ Each region record from `get_brain_regions()` carries:
 - `port_encoding`: what each designated port carries (see "Port encoding").
 - `coordinate_2d` (brain map position) and `coordinate_3d` (3D anchor).
 
-`get_region_circuit(region_id)` (or `compact=True` for names, dimensions, rules and synapse counts only) returns one region as a graph: members with roles, boundary
+`get_region_circuit(region_id)` (or `compact=True` for names, dimensions and paged edge summaries with synapse counts; add `include_rules=True` or scope with `area=` for the rule lists) returns one region as a graph: members with roles, boundary
 input and output areas, and edges split into `internal`, `incoming`, and `outgoing`. A member
 is a boundary input when it is an IPU or receives a mapping from outside the region, and a
 boundary output when it is an OPU or sends a mapping outside. `isolated_area_ids` lists areas
@@ -125,7 +125,7 @@ for several. Change them with `update_cortical_area(cortical_id, updates)`.
 | `neuron_excitability` | Fraction in 0..=1 of bursts a neuron above threshold actually fires (1 = always, 0.25 = one in four). Percent values such as 25 are rejected. |
 | `neuron_refractory_period` | Bursts after a fire in which the neuron neither integrates nor fires (membrane unchanged). |
 | `neuron_consecutive_fire_count`, `neuron_snooze_period` | Limit on back-to-back fires (0 = no limit); on reaching it the neuron rests refractory + snooze bursts. |
-| `neuron_mp_charge_accumulation` | On: negative input is clipped to 0, so inhibition cannot lower the potential. Off: negative input subtracts. Potential carries over between bursts (minus leak) either way. |
+| `neuron_mp_charge_accumulation` | On: potential carries over between bursts (minus leak), and a burst whose net input is negative adds 0, so inhibition cannot lower the potential. Off: negative input subtracts, and a neuron that does not fire is reset to 0 at the end of the burst, so it cannot sum input across bursts. To sum hits across bursts with inhibition intact, use delayed taps of the same source. |
 | `neuron_burst_engine_active` | Whether the area is processed at all. An area with it off never fires. |
 | `rate_modulated_leak` | Homeostatic leak that tunes itself toward a target firing rate (dense custom areas). `target_mode` is `area` (one target for all neurons) or `per_neuron`; `arm_bursts`, `arm_tau_bursts`, `min_target_firing_per_burst` and `arm_epoch` control per-neuron arming. Partial updates merge into the stored object (given keys override, absent keys are kept, a null key deletes it; a top-level null clears it), so `{"arm_epoch": n}` alone re-arms and keeps `target_mode`/`gain`. When to use it, sizing, arming and checks: [memory-and-plasticity.md](memory-and-plasticity.md#homeostatic-plasticity-rate_modulated_leak). Scheduled mapping PSC multipliers in the Trainer may be negative. |
 

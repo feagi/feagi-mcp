@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from feagi_mcp.feagi_client import FeagiClient
 from feagi_mcp.spike_record import (
+    SPIKE_REPLY_BUDGET_BYTES,
     LedgerCollector,
+    bound_spike_reply,
     expand_region_refs,
     record_spikes_window,
     runs_of,
+    spike_reply_bytes,
     summarize_frames,
 )
 
@@ -83,7 +91,10 @@ async def test_record_spikes_summarizes_fire_fraction_and_runs() -> None:
     assert a["top_voxels"][0]["voxel"] == [0, 0, 1]
     assert a["top_voxels"][0]["fraction"] == 0.5
     assert a["run_count"] == a["fired_bursts"]  # every other burst: runs of length 1
+    assert a["run_lengths"]["count"] == a["run_count"]
+    assert a["run_lengths"]["median"] == 1  # every fire run is one burst
     assert len(a["runs"]) <= 20
+    assert "_detail" not in result
     quiet = result["areas"][OTHER]
     assert quiet["fired_bursts"] == 0 and quiet["first_fire_burst"] is None
     # one acquire and one release for the recording, whatever the number of reads
@@ -288,6 +299,8 @@ async def test_background_record_spikes_returns_at_once_and_reports_the_summary(
     done = await client.get_spike_recording(rid)
     assert done["state"] == "done"
     assert done["result"]["areas"][AREA]["bursts_observed"] == 100
+    assert done["result"]["areas"][AREA]["run_lengths"]["count"] > 0
+    assert "_detail" not in done["result"]
     assert "_task" not in done and "_cancel" not in done
     listing = await client.get_spike_recording()
     assert listing["recordings"][0]["recording_id"] == rid
@@ -368,6 +381,131 @@ def test_modal_pattern_of_a_silent_area_has_no_modal() -> None:
     assert m["modal"] is None and m["distinct_patterns"] == 0 and m["empty_bursts"] == 2
 
 
+def _median(lengths: list[int]) -> float:
+    """Middle length, or the mean of the two central lengths when the count is even."""
+    ordered = sorted(lengths)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def _p90(lengths: list[int]) -> int:
+    """Nearest-rank 90th percentile: sorted length at ceil(0.9 * n) - 1."""
+    ordered = sorted(lengths)
+    return ordered[math.ceil(0.9 * len(ordered)) - 1]
+
+
+def _stamp_runs(
+    frames: dict[int, tuple[Any, ...]], start: int, lengths: list[int], pattern_at: Any
+) -> None:
+    """Write one fire run per length, with one silent burst between runs."""
+    burst = start
+    for index, length in enumerate(lengths):
+        voxel = pattern_at(index)
+        for _ in range(length):
+            frames[burst] = ([list(voxel)], [])
+            burst += 1
+        burst += 1
+
+
+def test_large_modal_recording_reply_stays_under_budget() -> None:
+    """10,000 bursts, 7 areas, ~800 runs, 111 patterns: reply under 20 KB.
+
+    The inlined ``runs[:max_runs]`` form of this recording is over the budget (the
+    measured get_spike_recording reply was 285.5 KB). The bounded reply keeps
+    run-length stats of every run, so the median is not the median of the first
+    ``max_runs`` runs, and the full lists are only in the detail file.
+    """
+    first = 350_127
+    bursts = 10_000
+    last = first + bursts - 1
+    max_runs = 500
+    lengths = [1] * 247 + [2] * 3 + [3] * 558  # 808 runs; first 500 median is 2.5
+    assert len(lengths) == 808
+    assert _median(lengths[:max_runs]) == 2.5
+    median_area = "area_median"
+    busy = [f"area_busy_{i}" for i in range(4)]
+    steady = "area_steady"
+    quiet = "area_quiet"
+    area_ids = [median_area, *busy, steady, quiet]
+    assert len(area_ids) == 7
+    collector = LedgerCollector(FakeLedger(), area_ids)  # type: ignore[arg-type]
+    window = range(first, last + 1)
+    for area_id in area_ids:
+        collector.names[area_id] = f"name_{area_id}"
+        collector.frames[area_id] = {b: ([], []) for b in window}
+    _stamp_runs(
+        collector.frames[median_area],
+        first,
+        lengths,
+        lambda index: (0, 0, index % 111),
+    )
+    busy_lengths = [1] * 960
+    for area_id in busy:
+        _stamp_runs(collector.frames[area_id], first, busy_lengths, lambda _index: (0, 0, 0))
+    for burst in window:
+        collector.frames[steady][burst] = ([[0, 0, 1]], [])
+
+    summary = summarize_frames(collector, first, last, max_runs=max_runs, modal=True)
+    csv_path = "/tmp/feagi-spike-record-fixture.csv"
+    header = {
+        "success": True,
+        "first_burst": first,
+        "last_burst": last,
+        "bursts_requested": bursts,
+        "timed_out": False,
+        "cancelled": False,
+    }
+    unbounded = {**header, **{k: v for k, v in summary.items() if k != "_detail"}}
+    unbounded["csv_path"] = csv_path
+    before = spike_reply_bytes(unbounded)
+    assert before > SPIKE_REPLY_BUDGET_BYTES
+
+    fitted = bound_spike_reply({**header, **summary, "csv_path": csv_path})
+    after = spike_reply_bytes(fitted)
+    assert after <= SPIKE_REPLY_BUDGET_BYTES
+    assert len(json.dumps(fitted).encode("utf-8")) < SPIKE_REPLY_BUDGET_BYTES
+    assert "_detail" not in fitted
+    assert fitted["truncated"] is True
+    assert fitted["csv_path"] == csv_path
+    assert fitted["bursts_observed"] == bursts
+
+    area = fitted["areas"][median_area]
+    stats = area["run_lengths"]
+    assert stats["count"] == 808
+    assert stats["min"] == 1
+    assert stats["max"] == 3
+    assert stats["median"] == _median(lengths) == 3.0
+    assert stats["p90"] == _p90(lengths)
+    assert area["fired_bursts"] == sum(lengths)
+    assert area["total_spikes"] == sum(lengths)
+    assert area["runs"] == []
+    assert area["runs_truncated"] is True
+    assert len(area["runs"]) <= max_runs
+    modal = area["modal_pattern"]
+    assert modal["distinct_patterns"] == 111
+    assert len(modal["top_patterns"]) == 8
+    assert modal["empty_runs"] == []
+    pattern_counts = [0] * 111
+    for index, length in enumerate(lengths):
+        pattern_counts[index % 111] += length
+    assert modal["top_patterns"][0]["count"] == max(pattern_counts)
+
+    path = Path(str(fitted["detail_path"]))
+    try:
+        detail = json.loads(path.read_text(encoding="utf-8"))
+    finally:
+        path.unlink()
+    stored = detail["areas"][median_area]
+    assert len(stored["runs"]) == 808
+    assert len(stored["patterns"]) == 111
+    assert max(pattern["count"] for pattern in stored["patterns"]) == max(pattern_counts)
+    for area_id in busy:
+        assert len(detail["areas"][area_id]["runs"]) == 960
+        assert len(fitted["areas"][area_id]["runs"]) <= max_runs
+
+
 async def test_record_spikes_window_modal_flag() -> None:
     out = await record_spikes_window(FakeLedger(), [AREA], 20, modal=True)
     m = out["areas"][AREA]["modal_pattern"]
@@ -375,3 +513,127 @@ async def test_record_spikes_window_modal_flag() -> None:
     assert m["empty_bursts"] > 0
     out = await record_spikes_window(FakeLedger(), [AREA], 20)
     assert "modal_pattern" not in out["areas"][AREA]
+
+
+class HistoryLedger(FakeLedger):
+    """FakeLedger with a real ring buffer: ``window`` bursts kept, nothing before ``floor``.
+
+    ``floor`` is the first burst the area was subscribed for (no frames exist before it, as for
+    an area first read after a burst). A frame outside either limit is not returned.
+    """
+
+    def __init__(self, window: int = 500, floor: int = 0) -> None:
+        super().__init__()
+        self.window = window
+        self.floor = floor
+
+    async def get_fire_history(self, area_ids: list[str], bursts: int) -> dict[str, Any]:
+        payload = await super().get_fire_history(area_ids, bursts)
+        cur = payload["current_burst"]
+        for entry in payload["areas"].values():
+            entry["window"] = self.window
+            entry["frames"] = [
+                f
+                for f in entry["frames"]
+                if f["burst"] >= self.floor and f["burst"] > cur - self.window
+            ]
+        return payload
+
+
+async def test_start_at_burst_in_the_past_records_that_window_from_the_ledger() -> None:
+    client = HistoryLedger()  # the counter reads 1010 before the subscription
+    result = await record_spikes_window(client, [AREA], bursts=5, start_at_burst=1000)
+    assert result["success"] is True, result
+    assert (result["first_burst"], result["last_burst"]) == (1000, 1004)
+    assert result["bursts_observed"] == 5 and result["gap_count"] == 0
+    assert result["areas"][AREA]["fired_bursts"] == 3  # bursts 1000, 1002, 1004 fire
+    assert client.acquired == [[AREA]] and client.released == [[AREA]]
+    # the first read reaches back to the start burst
+    assert client.history_calls[0][1] >= 1010 - 1000 + 1
+
+
+async def test_start_at_burst_in_the_future_waits_for_it() -> None:
+    client = HistoryLedger()
+    result = await record_spikes_window(client, [AREA], bursts=5, start_at_burst=1050)
+    assert result["success"] is True, result
+    assert (result["first_burst"], result["last_burst"]) == (1050, 1054)
+
+
+async def test_start_at_burst_older_than_the_ledger_window_is_refused() -> None:
+    client = HistoryLedger(window=50)
+    result = await record_spikes_window(client, [AREA], bursts=5, start_at_burst=950)
+    assert result["success"] is False
+    assert "older than the Fire Ledger window" in result["error"]
+    assert "oldest kept burst is 961" in result["error"]
+    assert "first_burst" not in result  # nothing is read from a nearby burst instead
+    assert client.released == [[AREA]]
+
+
+async def test_start_at_burst_before_the_area_was_recorded_is_refused() -> None:
+    client = HistoryLedger(floor=1005)
+    result = await record_spikes_window(client, [AREA], bursts=5, start_at_burst=1000)
+    assert result["success"] is False
+    assert (
+        "not in the Fire Ledger" in result["error"]
+        and "oldest recorded burst 1005" in (result["error"])
+    )
+    assert client.released == [[AREA]]
+
+
+async def test_start_at_burst_too_far_back_to_read_is_refused_before_subscribing() -> None:
+    client = HistoryLedger()
+    result = await record_spikes_window(client, [AREA], bursts=5, start_at_burst=500)
+    assert result["success"] is False and "reads at most" in result["error"]
+    assert client.acquired == []
+
+
+@pytest.mark.parametrize("bad", [-1, True, "1000", 1000.5])
+async def test_start_at_burst_must_be_a_non_negative_int(bad: Any) -> None:
+    client = HistoryLedger()
+    result = await record_spikes_window(client, [AREA], bursts=5, start_at_burst=bad)
+    assert result["success"] is False and "start_at_burst" in result["error"]
+    assert client.acquired == [] and client.history_calls == []
+
+
+async def test_foreground_budget_counts_the_wait_for_a_future_start() -> None:
+    near = await record_spikes_window(HistoryLedger(), [AREA], bursts=10, budget_s=1.0)
+    assert near["success"] is True
+    client = HistoryLedger()  # 0.001 s per burst: a start 2000 bursts ahead waits about 2 s
+    far = await record_spikes_window(
+        client, [AREA], bursts=10, budget_s=1.0, start_at_burst=1010 + 2000
+    )
+    assert far["success"] is False and "background=True" in far["error"]
+    assert client.released == [[AREA]]
+
+
+async def test_record_spikes_passes_start_at_burst_to_foreground_and_background() -> None:
+    client = FeagiClient()
+    seen: list[Any] = []
+
+    async def resolve(*refs: str) -> tuple[list[str], None]:
+        return list(refs), None
+
+    async def regions() -> dict[str, Any]:
+        return {}
+
+    async def fake_window(_c: Any, _ids: list[str], *_a: Any, **kw: Any) -> dict[str, Any]:
+        seen.append(kw.get("start_at_burst"))
+        return {"success": True, "first_burst": 1, "last_burst": 1}
+
+    client.get_regions_members = regions  # type: ignore[method-assign]
+    client._resolve_area_refs = resolve  # type: ignore[method-assign]
+    import feagi_mcp.feagi_client as fc
+
+    original = fc.record_spikes_window
+    fc.record_spikes_window = fake_window  # type: ignore[assignment]
+    try:
+        await client.record_spikes([AREA], 10, start_at_burst=77)
+        started = await client.record_spikes([AREA], 10, background=True, start_at_burst=88)
+        await asyncio.sleep(0)
+        await asyncio.gather(*[r["_task"] for r in client._recordings.values()])
+    finally:
+        fc.record_spikes_window = original
+    assert seen == [77, 88]
+    assert started["start_at_burst"] == 88
+    bad = await client.record_spikes([AREA], 10, start_at_burst=-3)
+    assert bad["success"] is False and "start_at_burst" in bad["error"]

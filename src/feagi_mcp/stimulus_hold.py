@@ -1,35 +1,32 @@
-"""Hold a stimulus on voxels for a duration without polling per burst.
+"""Hold a stimulus on voxels for a duration as one server-side stimulus schedule.
 
-FEAGI merges a ``manual_stimulation`` post into the *next* burst's fire queue, and the pending
-queue dedupes and drains every burst, so posting at twice the burst rate on a wall-clock
-schedule lands the stimulus on every burst (a duplicate post inside one burst is harmless).
-The loop therefore only posts; it never reads the burst counter or the fire queue per burst.
-What landed is read back from the Fire Ledger (:mod:`feagi_mcp.spike_record`), which is
-burst-aligned, over the window ``(first_post_burst, last_post_burst + 1]``.
+A hold is one ``POST /v1/simulation/stimulus_schedule`` with a single entry at burst offset D
+(0 without a start delay), ``repeat: {period_bursts: 1}`` and ``repeat_bursts: N``. FEAGI fires
+the voxels inside its burst loop on every burst of the window and enforces the end itself, so
+the call returns at once and nothing runs in this process. The hold id is the integer schedule
+id FEAGI returns.
+
+FEAGI echoes ``repeat_until_burst`` and ``label`` (and ``applied_potential``) in the response.
+An older FEAGI ignores those request fields and would leave an unbounded or unlabelled
+schedule running, so the echo is checked and a mismatch cancels the schedule (see
+:func:`check_schedule_echo`). The helpers here are pure; the HTTP calls live in
+:class:`feagi_mcp.feagi_client.FeagiClient`.
 """
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import math
-import time
-import uuid
 from typing import Any
 
-from feagi_mcp.spike_record import MAX_GAPS_LISTED, LedgerCollector
-from feagi_mcp.task_registry import public_view
-
-# A foreground hold answers inside one tool call, so it stays below MCP clients' tool-call
-# timeout; a background hold returns at once and may run for as long as a background
-# ``record_spikes`` window it drives.
-MAX_HOLD_S = 30.0
-MAX_BACKGROUND_HOLD_S = 600.0
-MAX_START_DELAY_S = 30.0
+# Longest hold or renewal, in seconds. A longer stimulus is renewed in steps.
+MAX_HOLD_S = 600.0
 MAX_LABEL_LEN = 64
-POSTS_PER_BURST = 2.0
-SETTLE_BURSTS = 3
+# Window records kept for ``get_stimulus_hold`` verification; the oldest are dropped first.
+MAX_HOLD_RECORDS = 50
 
+# First per-entry potential mismatches a schedule reply lists. Same "first N in the
+# summary" pattern as ``spike_record.MAX_RUNS_LISTED`` and ``runtime_diagnostics.EVENT_LIMIT``.
+MAX_POTENTIAL_MISMATCHES_LISTED = 20
 
 POTENTIAL_TOLERANCE = 1e-6
 
@@ -67,6 +64,114 @@ def check_applied_potential(potential: float | None, result: dict[str, Any]) -> 
     return None
 
 
+def _applied_value_differs(requested: float, applied: Any) -> bool:
+    """True when ``applied`` is not the requested potential, within tolerance."""
+    return (
+        isinstance(applied, bool)
+        or not isinstance(applied, (int, float))
+        or abs(float(applied) - float(requested)) > POTENTIAL_TOLERANCE
+    )
+
+
+def _mismatch_record(index: int, requested: float, applied: Any) -> dict[str, Any]:
+    """One per-entry potential mismatch: index, requested value, echoed value."""
+    return {"index": index, "requested": requested, "applied": applied}
+
+
+def collect_entry_potential_mismatches(
+    entry_potentials: list[float | None] | None, result: dict[str, Any]
+) -> dict[str, Any]:
+    """Compare every requested entry potential to FEAGI's echo.
+
+    Walks the whole list when ``applied_potentials`` is present (one number per entry).
+    A response without that key is an older FEAGI: only the first entry can be compared,
+    via ``applied_potential``. An omitted entry potential is the server default and is not
+    compared. The echoed list is not copied into the result.
+
+    Counts: ``entries`` (request length), ``scheduled`` (echo length, or the request length
+    when the schedule was accepted without a per-entry list), ``verified`` (requested
+    potentials that matched), ``mismatched`` (requested potentials that did not).
+    ``mismatches`` is every mismatch, in entry order. ``error`` is set when the list is
+    present and wrong; a missing list leaves the first-entry error to
+    :func:`check_applied_potential`.
+    """
+    requested = list(entry_potentials or [])
+    entries = len(requested)
+    list_present = "applied_potentials" in result
+    echoed = result.get("applied_potentials") if list_present else None
+    if not list_present:
+        mismatches: list[dict[str, Any]] = []
+        verified = 0
+        if requested and requested[0] is not None:
+            applied = result.get("applied_potential")
+            if _applied_value_differs(requested[0], applied):
+                mismatches.append(_mismatch_record(0, requested[0], applied))
+            else:
+                verified = 1
+        return {
+            "entries": entries,
+            "scheduled": entries,
+            "verified": verified,
+            "mismatched": len(mismatches),
+            "mismatches": mismatches,
+            "error": None,
+        }
+    if not isinstance(echoed, list) or len(echoed) != entries:
+        got = len(echoed) if isinstance(echoed, list) else type(echoed).__name__
+        return {
+            "entries": entries,
+            "scheduled": len(echoed) if isinstance(echoed, list) else 0,
+            "verified": 0,
+            "mismatched": entries,
+            "mismatches": [],
+            "error": (
+                "applied_potentials does not list one potential per entry "
+                f"({entries} entries, got {got})"
+            ),
+        }
+    mismatches = []
+    verified = 0
+    for index, (want, applied) in enumerate(zip(requested, echoed, strict=True)):
+        if want is None:
+            continue
+        if _applied_value_differs(want, applied):
+            mismatches.append(_mismatch_record(index, want, applied))
+        else:
+            verified += 1
+    error = None
+    if mismatches:
+        first = mismatches[0]
+        error = (
+            f"entries[{first['index']}] potential {first['requested']:g} was not applied "
+            f"(applied_potentials[{first['index']}]={first['applied']!r})"
+        )
+    return {
+        "entries": entries,
+        "scheduled": len(echoed),
+        "verified": verified,
+        "mismatched": len(mismatches),
+        "mismatches": mismatches,
+        "error": error,
+    }
+
+
+def check_entry_applied_potentials(
+    entry_potentials: list[float | None] | None, result: dict[str, Any]
+) -> str | None:
+    """An error when ``applied_potentials`` is present and does not match every requested entry.
+
+    A response without the key is an older FEAGI: only ``applied_potential`` (the first entry)
+    can be checked. When the key is present it must be one number per entry, and each entry that
+    requested a potential must match. An omitted entry potential is the server default and is
+    not compared here. Every present entry is checked; the message names the first mismatch
+    and does not include the echoed list.
+    """
+    if entry_potentials is None or "applied_potentials" not in result:
+        return None
+    error = collect_entry_potential_mismatches(entry_potentials, result)["error"]
+    return error if isinstance(error, str) else None
+
+
 def validate_label(label: Any) -> str | None:
     """An error message when ``label`` is not None or a non-empty string of <= 64 characters."""
     if label is None:
@@ -76,27 +181,8 @@ def validate_label(label: Any) -> str | None:
     return None
 
 
-def renew_hold(state: dict[str, Any], seconds: float) -> str | None:
-    """Make a running or pending hold last ``seconds`` more from now; an error message if not.
-
-    A hold still in its start delay simply gets ``seconds`` as its length. The loop in
-    :func:`run_hold` reads ``state["duration_s"]`` on every post, so the new end applies at once.
-    """
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
-        return "seconds must be a number"
-    if not math.isfinite(seconds) or not 0 < seconds <= MAX_BACKGROUND_HOLD_S:
-        return f"seconds must be in (0, {MAX_BACKGROUND_HOLD_S:g}]"
-    if state["state"] not in ("pending", "running"):
-        return f"hold is {state['state']}, not running"
-    started = state.get("_started")
-    elapsed = time.monotonic() - started if isinstance(started, float) else 0.0
-    state["duration_s"] = elapsed + float(seconds)
-    state["renewals"] = int(state.get("renewals", 0)) + 1
-    return None
-
-
 def validate_hold_args(
-    voxels: Any, duration_s: Any, start_delay_s: Any, background: bool = False
+    voxels: Any, duration_s: Any, start_delay_s: Any = 0.0
 ) -> tuple[list[list[int]], float, float] | str:
     """Normalized ``(voxels, duration_s, start_delay_s)`` or an error message."""
     if not isinstance(voxels, list) or not voxels:
@@ -105,156 +191,142 @@ def validate_hold_args(
     for v in voxels:
         if not isinstance(v, (list, tuple)) or len(v) != 3:
             return f"voxel {v!r} is not [x, y, z]"
+        if not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in v):
+            return f"voxel {v!r} is not non-negative integers [x, y, z]"
         clean.append([int(v[0]), int(v[1]), int(v[2])])
-    try:
-        duration = float(duration_s)
-        delay = float(start_delay_s)
-    except (TypeError, ValueError):
-        return "duration_s and start_delay_s must be numbers"
-    cap = MAX_BACKGROUND_HOLD_S if background else MAX_HOLD_S
-    if not 0 < duration <= cap:
-        mode = "background" if background else "foreground (use background=True for longer)"
-        return f"duration_s must be in (0, {cap:g}] for a {mode} hold"
-    if not 0 <= delay <= MAX_START_DELAY_S:
-        return f"start_delay_s must be in [0, {MAX_START_DELAY_S:g}]"
+    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+        return "duration_s must be a number"
+    duration = float(duration_s)
+    if not math.isfinite(duration) or not 0 < duration <= MAX_HOLD_S:
+        return f"duration_s must be in (0, {MAX_HOLD_S:g}] (renew_stimulus extends a hold)"
+    if isinstance(start_delay_s, bool) or not isinstance(start_delay_s, (int, float)):
+        return "start_delay_s must be a number"
+    delay = float(start_delay_s)
+    if not math.isfinite(delay) or delay < 0:
+        return "start_delay_s must be a finite number >= 0"
     return clean, duration, delay
 
 
-def landing_report(
-    frames: dict[int, tuple[list[list[int]], list[int]]],
-    voxels: list[list[int]],
-    first_post_burst: int,
-    last_post_burst: int,
-) -> dict[str, Any]:
-    """Which bursts in ``(first_post_burst, last_post_burst + 1]`` fired every held voxel."""
-    wanted = {tuple(v) for v in voxels}
-    window = range(first_post_burst + 1, last_post_burst + 2)
-    landed = 0
-    no_frame: list[int] = []
-    missed: list[int] = []
-    for b in window:
-        frame = frames.get(b)
-        if frame is None:
-            no_frame.append(b)
-        elif wanted <= {tuple(v) for v in frame[0]}:
-            landed += 1
-        else:
-            missed.append(b)
-    return {
-        "window": [first_post_burst + 1, last_post_burst + 1],
-        "checked": len(window),
-        "landed": landed,
-        "missed_count": len(missed),
-        "missed": missed[:MAX_GAPS_LISTED],
-        "no_ledger_frame_count": len(no_frame),
-        "no_ledger_frame": no_frame[:MAX_GAPS_LISTED],
-    }
+def bursts_for_seconds(
+    seconds: float, burst_interval_s: Any, minimum: int = 1
+) -> tuple[int, str | None]:
+    """Whole bursts that cover ``seconds`` (rounded up, at least ``minimum``), or an error."""
+    if (
+        isinstance(burst_interval_s, bool)
+        or not isinstance(burst_interval_s, (int, float))
+        or not math.isfinite(burst_interval_s)
+        or burst_interval_s <= 0
+    ):
+        return 0, "burst_interval_seconds unavailable from /v1/burst_engine/config"
+    return max(minimum, math.ceil(seconds / burst_interval_s)), None
 
 
-def hold_summary(state: dict[str, Any]) -> dict[str, Any]:
-    """The public view of a hold record (no internal handles)."""
-    return public_view(state)
+def check_schedule_echo(
+    result: dict[str, Any],
+    *,
+    label: str | None,
+    repeat_bursts: int | None,
+    potential: float | None,
+    min_start_burst: int | None = None,
+    entry_potentials: list[float | None] | None = None,
+) -> str | None:
+    """An error message when FEAGI's schedule receipt does not echo what was requested.
 
-
-async def run_hold(
-    client: Any,
-    state: dict[str, Any],
-    area_id: str,
-    voxels: list[list[int]],
-    duration_s: float,
-    start_delay_s: float,
-    verify: bool,
-    potential: float | None = None,
-) -> dict[str, Any]:
-    """Run one hold, updating ``state`` in place; returns the final summary."""
-    cancel: asyncio.Event = state["_cancel"]
-    # the loop reads state["duration_s"] on every post, so renew_hold can extend a running hold
-    state.setdefault("duration_s", duration_s)
-    collector: LedgerCollector | None = None
-    try:
-        cfg = await client.get_burst_engine_config()
-        interval = cfg.get("burst_interval_seconds")
-        if not isinstance(interval, (int, float)) or interval <= 0:
-            raise RuntimeError("burst_interval_seconds unavailable from /v1/burst_engine/config")
-        state["burst_interval_s"] = float(interval)
-        if start_delay_s > 0:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(cancel.wait(), timeout=start_delay_s)
-        if cancel.is_set():
-            state["state"] = "cancelled"
-            return hold_summary(state)
-        if verify:
-            collector = LedgerCollector(client, [area_id])
-            err = await collector.start()
-            if err is not None:
-                state["verify_error"] = err
-                collector = None
-            else:
-                collector.begin_pump()
-        payload = {area_id: voxels}
-        first_counter = (await client.get_burst_counter()).get("burst_counter")
-        period = interval / POSTS_PER_BURST
-        state["state"] = "running"
-        started = time.monotonic()
-        state["_started"] = started
-        next_at = started
-        posts = failures = late = 0
-        while time.monotonic() - started < state["duration_s"] and not cancel.is_set():
-            res = await client._post_stimulation(payload, "force_fire", potential)
-            posts += 1
-            if res.get("applied_potential") is not None:
-                state["applied_potential"] = res["applied_potential"]
-            if not res.get("success"):
-                failures += 1
-                state["first_failure"] = state.get("first_failure") or res.get("error")
-            next_at += period
-            wait = next_at - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            else:
-                late += 1
-        last_counter = (await client.get_burst_counter()).get("burst_counter")
-        state.update(
-            posts_sent=posts,
-            post_failures=failures,
-            late_posts=late,
-            elapsed_s=round(time.monotonic() - started, 3),
-            first_post_burst=first_counter,
-            last_post_burst=last_counter,
+    FEAGI always returns ``repeat_until_burst`` and ``label``; a bounded repeat of N bursts
+    must end at ``start_burst + N - 1`` and report that burst as ``end_burst``. A missing or
+    different echo means an older FEAGI ignored the field, so the schedule is not what the
+    caller asked for. ``min_start_burst`` (the burst counter at request plus the start delay in
+    bursts) is the earliest burst the schedule may start on; an earlier ``start_burst`` means
+    the delay was not applied.
+    """
+    problems: list[str] = []
+    if min_start_burst is not None:
+        first = result.get("start_burst")
+        if not isinstance(first, int) or isinstance(first, bool) or first < min_start_burst:
+            problems.append(f"start_burst={first!r} (expected >= {min_start_burst})")
+    if repeat_bursts is not None:
+        start = result.get("start_burst")
+        until = result.get("repeat_until_burst")
+        end = result.get("end_burst")
+        if not isinstance(start, int) or isinstance(start, bool):
+            problems.append(f"start_burst={start!r}")
+        elif until != start + repeat_bursts - 1 or isinstance(until, bool):
+            problems.append(f"repeat_until_burst={until!r} (expected {start + repeat_bursts - 1})")
+        elif end != until:
+            problems.append(f"end_burst={end!r} (expected {until})")
+    expected_label = label.strip() if label is not None else None
+    if result.get("label") != expected_label:
+        problems.append(f"label={result.get('label')!r} (expected {expected_label!r})")
+    if problems:
+        return (
+            "the running FEAGI did not echo the schedule it was asked for ("
+            + "; ".join(problems)
+            + "); update FEAGI to a version with bounded, labelled stimulus schedules."
         )
-        if (
-            collector is not None
-            and isinstance(first_counter, int)
-            and isinstance(last_counter, int)
-        ):
-            await asyncio.sleep(SETTLE_BURSTS * interval)
-            await collector.finish()
-            state["landed"] = landing_report(
-                collector.frames[area_id], voxels, first_counter, last_counter
-            )
-            collector = None
-        state["state"] = "cancelled" if cancel.is_set() else "done"
-    except Exception as e:  # noqa: BLE001 - reported in the hold record
-        state["state"] = "failed"
-        state["error"] = str(e)
-    finally:
-        if collector is not None:
-            await collector.close()
-    return hold_summary(state)
+    single = check_applied_potential(potential, result)
+    listed = check_entry_applied_potentials(entry_potentials, result)
+    if single and listed:
+        return f"{single} {listed}"
+    return single or listed
 
 
-def new_hold_state(
-    area_id: str, voxels: list[list[int]], duration_s: float, label: str | None = None
+def window_record(
+    result: dict[str, Any], area_id: str, bursts: int, delay_bursts: int = 0
 ) -> dict[str, Any]:
-    """A fresh hold record; ``label`` (optional) groups holds for cancel and renew by label."""
-    state = {
-        "hold_id": uuid.uuid4().hex[:12],
-        "state": "pending",
+    """The in-process record of one accepted hold, kept to verify it later."""
+    record: dict[str, Any] = {
+        "hold_id": result["schedule_id"],
         "area_id": area_id,
-        "voxels": voxels,
-        "duration_s": duration_s,
-        "_cancel": asyncio.Event(),
+        "start_burst": result["start_burst"],
+        "end_burst": result["end_burst"],
+        "bursts": bursts,
+        "start_delay_bursts": delay_bursts,
     }
-    if label is not None:
-        state["label"] = label.strip()
-    return state
+    if result.get("label") is not None:
+        record["label"] = result["label"]
+    return record
+
+
+def remember_hold(records: dict[int, dict[str, Any]], record: dict[str, Any]) -> None:
+    """Store ``record`` by hold id, dropping the oldest records beyond ``MAX_HOLD_RECORDS``."""
+    records[record["hold_id"]] = record
+    while len(records) > MAX_HOLD_RECORDS:
+        del records[next(iter(records))]
+
+
+def hold_state(
+    record: dict[str, Any] | None, row: dict[str, Any] | None, burst: int | None
+) -> dict[str, Any]:
+    """The state of one hold from FEAGI's schedule listing and the in-process window record.
+
+    ``row`` is the hold's entry in ``GET /v1/simulation/stimulus_schedule`` (None when not
+    listed); ``burst`` is the current burst counter. A listed hold is ``active``. An unlisted
+    one is ``finished`` when the burst counter has passed its recorded end, otherwise
+    ``ended_early`` (cancelled, or FEAGI cleared its schedules on a genome load or engine stop).
+    ``window_matches_record`` is False when the live window differs from the recorded one,
+    which a renewal made outside this server can cause.
+    """
+    out: dict[str, Any] = {}
+    if record is not None:
+        out["area_id"] = record["area_id"]
+    if row is not None:
+        out["state"] = "active"
+        for key in ("start_burst", "end_burst", "label", "next_burst"):
+            if row.get(key) is not None:
+                out[key] = row[key]
+        if record is not None:
+            out["window_matches_record"] = (
+                row.get("start_burst") == record["start_burst"]
+                and row.get("end_burst") == record["end_burst"]
+            )
+        return out
+    if record is None:
+        raise ValueError("a hold that is not listed needs its record")
+    out.update(start_burst=record["start_burst"], end_burst=record["end_burst"])
+    if "label" in record:
+        out["label"] = record["label"]
+    passed = isinstance(burst, int) and burst > record["end_burst"]
+    out["state"] = "finished" if passed else "ended_early"
+    if burst is not None:
+        out["current_burst"] = burst
+    return out

@@ -23,9 +23,7 @@ learning phases, memory formation), not only for learning. Learning details:
 - **Timing:** driver fires on burst t, the factor applies from burst t+1 and is recomputed every
   burst (engine:399-405; test_conditional_gate.rs:119-160). A one-shot trigger holds for the
   spike train: forced refires at the trigger potential, then rest (engine:344-394).
-- **Subscribe:** `neuro.*`, `memory.formation` and `memory.freeze` on cortical areas (area property
-  `modulators`); `synaptic.*` on mapping rules (rule key `modulators`). Wrong level or unknown id
-  is rejected at write time (genome_service_impl.rs:1403-1430, connectome_service_impl.rs:3130-3155).
+- **Subscribe:** `neuro.*` and `memory.*` on cortical areas (property `modulators`); `synaptic.*` on mapping rules. Wrong level or unknown id is rejected.
 - **Groups:** the synaptic ids of one rule form a group id stamped on that mapping's synapses;
   identical id sets share a group; group 0 means none (engine:217-240,
   connectome_manager.rs:5774-5787).
@@ -38,7 +36,8 @@ learning phases, memory formation), not only for learning. Learning details:
 | `synaptic.gate` | largest s (open if any gate is open) | kind:199 |
 | Gate with gain in one group | gate x gain, so a closed gate zeroes it | engine:525-530 |
 | `memory.formation` | product of (1 + s), clamped 0..1 | kind:205 |
-| `memory.freeze` | frozen while the combined signal is > 0 | feagi-core, not re-read here |
+| `memory.freeze` | frozen while the combined signal is > 0 | feagi-core |
+| `memory.forget` | sum of s; STM fades and recent LTM is demoted while s > 0 | feagi-core |
 
 ## Types
 
@@ -56,10 +55,11 @@ Silent driver = rest value. Every type accepts `graded`; it scales s by driver M
 | `memory.formation` | memory area | factor clamp(1+s, 0, 1); new memory neurons are blocked only at factor 0, so m = -100 at full drive; -50 and any positive m do nothing (engine:174-190) | forms normally; recall and existing memories keep running (plasticity/src/service.rs:4916-4950) |
 | `memory.freeze` | memory area | m > 0 only; area is frozen while the driver's combined signal > 0 (see recipe 2) | not frozen; non-memory areas reject it |
 | `memory.capture` | memory area | 1..100; records episodes ([memory-capture.md](memory-capture.md)) | off |
+| `memory.forget` | memory area | 1..100; s > 0 fades unused STM and demotes LTM recalled within `recency_window_bursts` (default: area initial lifespan) | no effect when silent; non-memory areas reject it |
 
 ## Recipes
 
-Verify each with `record_spikes()` (burst-exact `fire_fraction`) unless the line says otherwise.
+Verify with `record_spikes()` unless the line says otherwise.
 
 1. **R-STDP reward and punishment.** Two `synaptic.reward` modulators (+100, -100), each driver
    fed only by hard-wired detectors: plastic input into a reward driver is rejected in either
@@ -74,9 +74,7 @@ Verify each with `record_spikes()` (burst-exact `fire_fraction`) unless the line
      factor <= 0 freezes `stdp`, `rstdp` and `associative_memory` rules; graded factors > 0
      only scale eta.
    - *Circuit-driven, memory areas:* `memory.freeze` (m > 0) subscribed on the memory area: it
-     becomes a full snapshot (no new memory neurons, no ageing or expiry, no lifespan growth, no
-     long-term conversion or consolidation, never evicted by other areas) and learns nothing on
-     mappings into or out of it. Existing memory neurons still fire.
+     is a full snapshot: no creation, ageing, growth, conversion or eviction, and mappings into or out of it do not learn. Existing memory neurons still fire.
    - *Manual switch:* `freeze_mapping_plasticity()` (one mapping) and
      `set_memory_area_learning_frozen()` (one memory area). These are brain-instance state, not
      genome: kept in brain snapshots, cleared on genome reload. The Brain Visualizer "Learning"

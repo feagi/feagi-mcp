@@ -6,7 +6,7 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 
 ## Modulators
 
-- `list_modulator_types()`: List the fixed modulator types.
+- `list_modulator_types()`: List the fixed modulator types, including `memory.forget`.
 - `list_modulators()`: List modulator instances in the loaded genome.
 - `get_modulator()`: Read one modulator instance.
 - `create_modulator()`: Create a modulator instance and its 1x1x1 driver area, or adopt an existing area.
@@ -37,14 +37,14 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 - `stimulate_area()`: Stimulate a cortical area for testing.
 - `stimulate_area_batch()`: Stimulate many voxels in one cortical area in a single request.
 - `run_stimulus_protocol()`: Present a timed stimulus sequence and record per-burst firing in one call.
-- `hold_stimulus()`: Hold voxels of one area firing on every burst for `duration_s` seconds.
-- `get_stimulus_hold()`: Outcome of a `hold_stimulus` hold (state, posts, `landed` check), or list holds.
+- `hold_stimulus()`: Hold voxels of one area firing every burst for `duration_s` seconds; returns at once.
+- `get_stimulus_hold()`: State of a `hold_stimulus` hold, or of every hold this server started.
 - `schedule_stimulus()`: Force-fire voxels at exact burst offsets, inside the burst loop (no wall-clock jitter).
-- `cancel_stimulus()`: Cancel one `schedule_stimulus` schedule, or a whole labelled group of stimuli.
-- `renew_stimulus()`: Make every running `hold_stimulus` hold with `label` last `seconds` more from now.
-- `get_stimulus_schedule()`: Active `schedule_stimulus` schedules: ids, burst range, remaining entries, next burst.
-- `record_spikes()`: Burst-exact firing of up to 64 areas over the next `bursts` bursts.
-- `get_spike_recording()`: State of a `record_spikes(background=True)` recording, or the list of recordings.
+- `cancel_stimulus()`: Cancel one schedule or hold by id, or every schedule and hold with a label.
+- `renew_stimulus()`: Make a bounded hold or schedule (by id, or all with a `label`) end `seconds` from now.
+- `get_stimulus_schedule()`: Active `schedule_stimulus` and `hold_stimulus` schedules: ids, bursts, label, next burst.
+- `record_spikes()`: Burst-exact firing of up to 64 areas. Full runs go to `detail_path` past 20 KB.
+- `get_spike_recording()`: State of a background `record_spikes` recording. A finished result is that compact summary.
 - `analyze_run()`: Acceptance metrics from a spikes CSV, as compact JSON (never rows).
 - `monitor_activity()`: Monitor real-time neural activity, plus lifetime fire-count enrichment.
 - `monitor_activity_batch()`: Monitor multiple cortical areas concurrently.

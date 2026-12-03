@@ -250,6 +250,31 @@ class TestInspectCorticalAreasMinimal:
         assert out["id_b"]["rate_modulated_leak"] == rml
 
     @pytest.mark.asyncio
+    async def test_exposes_constant_leak_and_leak_current_fields(self, mock_client):
+        rml = {
+            "enabled": True,
+            "leak_target": "current",
+            "leak_current_min": 0.0,
+            "leak_current_max": 4.0,
+        }
+        payload = {
+            "cortical_name": "c",
+            "area_type": "CUSTOM",
+            "neuron_constant_leak": 0.25,
+            "properties": {"rate_modulated_leak": rml},
+        }
+        mock_client._client.post.return_value = _ok({"id_k": payload})
+        out = await mock_client.inspect_cortical_areas_minimal(["id_k"])
+        assert out["id_k"]["neuron_constant_leak"] == 0.25
+        assert out["id_k"]["rate_modulated_leak"] == rml
+        mock_client._client.post.return_value = _ok(payload)
+        one = await mock_client.get_area_parameters("id_k")
+        assert one["neuron_constant_leak"] == 0.25
+        assert one["rate_modulated_leak"]["leak_target"] == "current"
+        # Compact: the projection stays small.
+        assert len(str(one)) < 2000
+
+    @pytest.mark.asyncio
     async def test_get_area_parameters_returns_whole_rate_modulated_leak(self, mock_client):
         rml = {
             "enabled": True,

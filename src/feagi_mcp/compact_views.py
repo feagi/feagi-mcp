@@ -11,6 +11,15 @@ from typing import Any
 
 from feagi_mcp.region_circuit import collect_member_areas, mapping_edges
 
+# Edges per ``get_region_circuit(compact=True)`` page. Derived from the 20 KB reply budget and
+# measured bytes per row on a 30-area region (names ~25 chars): a summary row (src, dst, scope,
+# synapses) is ~114 B, a row with its rules ~309 B (two to three rules per edge). Each page gets
+# ~12 KB of the budget for edges (12000 / 114 -> 100; 12000 / 309 -> 40), leaving the rest for
+# the member list on the first page (~2.5 KB for 30 areas) and for longer names. Measured once;
+# re-derive on new data.
+REGION_EDGE_PAGE = 100
+REGION_EDGE_PAGE_WITH_RULES = 40
+
 
 def compact_rule(rule: Any) -> dict[str, Any]:
     """One mapping rule as ``{rule, psc, delay, plastic}`` (plus ``scalar`` when not 1,1,1)."""
@@ -100,6 +109,51 @@ def region_member_ids(
     return members
 
 
+def _edge_scope(src: str, dst: str, member_set: set[str]) -> str:
+    """``internal`` (both ends in the region), ``incoming`` (from outside) or ``outgoing``."""
+    if src in member_set and dst in member_set:
+        return "internal"
+    return "incoming" if dst in member_set else "outgoing"
+
+
+def region_edge_page_size(with_rules: bool, limit: int | None) -> int:
+    """Edges per page: ``limit`` when given, else the default for the row shape."""
+    if limit is not None:
+        return limit
+    return REGION_EDGE_PAGE_WITH_RULES if with_rules else REGION_EDGE_PAGE
+
+
+def scoped_region_pairs(
+    cortical_map: dict[str, Any], member_set: set[str], area_id: str | None = None
+) -> list[tuple[str, str]]:
+    """Region edges, narrowed to the ones that touch ``area_id`` when it is given."""
+    pairs = region_edge_pairs(cortical_map, member_set)
+    if area_id is None:
+        return pairs
+    return [(s, d) for s, d in pairs if s == area_id or d == area_id]
+
+
+def region_page_pairs(
+    regions: dict[str, Any],
+    cortical_map: dict[str, Any],
+    region_id: str,
+    include_child_regions: bool = True,
+    *,
+    include_rules: bool = False,
+    area_id: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[tuple[str, str]]:
+    """The edge pairs :func:`compact_region` returns for this page (``KeyError`` if unknown).
+
+    Lets a caller read synapse counts for the page's edges only.
+    """
+    members = region_member_ids(regions, region_id, include_child_regions)
+    pairs = scoped_region_pairs(cortical_map, set(members), area_id)
+    size = region_edge_page_size(include_rules or area_id is not None, limit)
+    return pairs[offset : offset + size]
+
+
 def compact_region(
     regions: dict[str, Any],
     cortical_map: dict[str, Any],
@@ -107,8 +161,19 @@ def compact_region(
     region_id: str,
     include_child_regions: bool = True,
     counts: dict[tuple[str, str], int | None] | None = None,
+    *,
+    include_rules: bool = False,
+    area_id: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
-    """Compact region view; ``{"error": "unknown_region", ...}`` for an unknown id."""
+    """Compact region view; ``{"error": "unknown_region", ...}`` for an unknown id.
+
+    Edges are summary rows ``{src, dst, scope, synapses}``. Each row also carries its ``rules``
+    when ``include_rules`` is set or the view is scoped to one area (``area_id``: only the
+    edges that touch it). Edges are paged (``limit`` / ``offset``; the default page size
+    depends on the row shape) and the members are listed on the first page only.
+    """
     rid = region_id.strip()
     try:
         members = region_member_ids(regions, rid, include_child_regions)
@@ -119,24 +184,40 @@ def compact_region(
             "hint": "list region ids with get_brain_regions",
         }
     member_set = set(members)
+    with_rules = include_rules or area_id is not None
+    pairs = scoped_region_pairs(cortical_map, member_set, area_id)
+    size = region_edge_page_size(with_rules, limit)
+    window = pairs[offset : offset + size]
     edges: list[dict[str, Any]] = []
-    for src, dst in region_edge_pairs(cortical_map, member_set):
-        row = _edge_row(src, dst, cortical_map, geometry, counts)
-        row["scope"] = (
-            "internal"
-            if src in member_set and dst in member_set
-            else "incoming"
-            if dst in member_set
-            else "outgoing"
-        )
+    for src, dst in window:
+        row: dict[str, Any] = {
+            "src": area_name(geometry, src),
+            "dst": area_name(geometry, dst),
+            "scope": _edge_scope(src, dst, member_set),
+        }
+        if counts is not None:
+            row["synapses"] = counts.get((src, dst))
+        if with_rules:
+            row["rules"] = [compact_rule(r) for r in cortical_map[src][dst]]
         edges.append(row)
+    end = offset + len(window)
     entry = regions[rid]
-    return {
+    view: dict[str, Any] = {
         "title": entry.get("title", ""),
         "member_count": len(members),
-        "members": [area_row(geometry, c) for c in members],
+        "edge_count": len(pairs),
+        "returned": len(edges),
+        "offset": offset,
+        "limit": size,
+        "next_offset": end if end < len(pairs) else None,
+        "rules_included": with_rules,
         "edges": edges,
     }
+    if area_id is not None:
+        view["area"] = area_name(geometry, area_id)
+    if offset == 0:
+        view["members"] = [area_row(geometry, c) for c in members]
+    return view
 
 
 def region_edge_pairs(cortical_map: dict[str, Any], member_set: set[str]) -> list[tuple[str, str]]:

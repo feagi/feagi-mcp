@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -40,7 +41,12 @@ from feagi_mcp.circuit_spec import (
     calls_for,
     coding_areas_of,
     execute_plan,
+    execute_region_set,
+    expand_region_set,
     expand_spec,
+    present_dry_run_report,
+    region_set_calls,
+    stamp_region_coordinates,
 )
 from feagi_mcp.classifiers import (
     build_classifier_inspect,
@@ -53,8 +59,7 @@ from feagi_mcp.compact_views import (
     compact_map,
     compact_region,
     filter_map_to_area,
-    region_edge_pairs,
-    region_member_ids,
+    region_page_pairs,
 )
 from feagi_mcp.connectivity_rules import (
     PATTERN_LANGUAGE,
@@ -137,14 +142,18 @@ from feagi_mcp.spike_record import (
 )
 from feagi_mcp.stance_mapping import compile_stance_offset_rows
 from feagi_mcp.stimulus_hold import (
+    MAX_HOLD_S,
+    MAX_POTENTIAL_MISMATCHES_LISTED,
+    bursts_for_seconds,
     check_applied_potential,
-    hold_summary,
-    new_hold_state,
-    renew_hold,
-    run_hold,
+    check_schedule_echo,
+    collect_entry_potential_mismatches,
+    hold_state,
+    remember_hold,
     validate_hold_args,
     validate_label,
     validate_potential,
+    window_record,
 )
 from feagi_mcp.synapse_counts import edge_synapse_counts
 from feagi_mcp.task_registry import (
@@ -528,6 +537,17 @@ def _summarize_cortical_activity(payload: dict[str, Any]) -> dict[str, Any]:
 # Dynamic memory neurons are allocated from this id upward (dense neurons stay below).
 MEMORY_NEURON_ID_BASE = 50_000_000
 
+# A synapse summary lists at most this many distinct weight (and PSP) values. Learned weights can
+# be all-distinct (one per synapse), so the full list grows with the area; the count stays exact.
+SYNAPSE_SUMMARY_MAX_UNIQUE_VALUES = 32
+
+# Edges per ``list_area_synapses(view="edges")`` page when no ``limit`` is given. Derived from
+# the 20 KB reply budget and the measured size of a raw edge row: a memory area with 198
+# synapses came back as 54.4 KB, about 275 B per edge. Edges get 80% of the budget (the rest
+# is the listing's own fields and a margin for longer numbers): floor(0.8 * 20000 / 275) = 58.
+# Measured once; re-derive if the edge row shape grows.
+SYNAPSE_EDGES_DEFAULT_PAGE = 58
+
 
 def _path_id(value: str) -> str:
     """Percent-encode an id embedded in a URL path.
@@ -568,6 +588,45 @@ def _modulator_ids_on_area(area: dict[str, Any]) -> list[str]:
         if isinstance(bag, list):
             return [item for item in bag if isinstance(item, str)]
     return []
+
+
+def _evenly_sampled(sorted_values: list[float], cap: int) -> list[float]:
+    """Return ``sorted_values`` unchanged, or ``cap`` evenly spaced values with min and max kept."""
+    if len(sorted_values) <= cap:
+        return sorted_values
+    if cap < 2:
+        return sorted_values[:cap]
+    last = len(sorted_values) - 1
+    return [sorted_values[round(i * last / (cap - 1))] for i in range(cap)]
+
+
+def filter_synapse_edges(
+    edges: list[Any],
+    *,
+    source_neuron_id: int | None = None,
+    target_neuron_ids: set[int] | None = None,
+) -> list[Any]:
+    """Keep edges from one source neuron and/or onto a set of target neurons.
+
+    ``None`` means no filter on that field. An edge that is not a dict, or lacks the field a
+    filter reads, does not match an active filter.
+    """
+    if source_neuron_id is None and target_neuron_ids is None:
+        return edges
+    kept: list[Any] = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        if source_neuron_id is not None:
+            src = edge.get("source_neuron_id", edge.get("src_id"))
+            if isinstance(src, bool) or src != source_neuron_id:
+                continue
+        if target_neuron_ids is not None:
+            dst = edge.get("target_neuron_id", edge.get("dst_id"))
+            if isinstance(dst, bool) or dst not in target_neuron_ids:
+                continue
+        kept.append(edge)
+    return kept
 
 
 def summarize_synapse_edges(edges: list[Any]) -> dict[str, Any]:
@@ -619,8 +678,15 @@ def summarize_synapse_edges(edges: list[Any]) -> dict[str, Any]:
         "synapse_count": len(edges),
         "unique_source_count": len(set(source_ids)),
         "unique_target_count": len(set(target_ids)),
-        "unique_weights": unique_weights,
-        "unique_postsynaptic_potentials": unique_psps,
+        "unique_weight_count": len(unique_weights),
+        "unique_weights": _evenly_sampled(unique_weights, SYNAPSE_SUMMARY_MAX_UNIQUE_VALUES),
+        "unique_weights_truncated": len(unique_weights) > SYNAPSE_SUMMARY_MAX_UNIQUE_VALUES,
+        "unique_postsynaptic_potential_count": len(unique_psps),
+        "unique_postsynaptic_potentials": _evenly_sampled(
+            unique_psps, SYNAPSE_SUMMARY_MAX_UNIQUE_VALUES
+        ),
+        "unique_postsynaptic_potentials_truncated": len(unique_psps)
+        > SYNAPSE_SUMMARY_MAX_UNIQUE_VALUES,
         "all_weights_equal": len(unique_weights) <= 1,
         "all_psp_equal": len(unique_psps) <= 1,
         "synapse_types": sorted(synapse_types, key=lambda v: str(v)),
@@ -848,18 +914,26 @@ def _shape_synapse_view(
     *,
     raw_list_when_unpaged: bool = False,
 ) -> Any:
-    """Apply summary or optional paging to a synapse-edge list."""
+    """Apply summary or optional paging to a synapse-edge list.
+
+    A paged reply carries ``synapse_count`` (total), ``returned``, ``offset``, ``limit`` (None
+    when the whole remainder is returned), ``truncated`` and ``next_offset`` (None on the last
+    page).
+    """
     if view == "summary":
         return summarize_synapse_edges(edges)
     if raw_list_when_unpaged and limit is None and offset == 0:
         return edges
     start = offset
     window = edges[start:] if limit is None else edges[start : start + limit]
+    end = start + len(window)
     return {
         "synapse_count": len(edges),
         "returned": len(window),
         "offset": start,
-        "truncated": (start + len(window)) < len(edges),
+        "limit": limit,
+        "truncated": end < len(edges),
+        "next_offset": end if end < len(edges) else None,
         "synapses": window,
     }
 
@@ -1336,6 +1410,169 @@ def _channel_aliases(channel: dict[str, Any]) -> list[str]:
 
 STIMULATION_HOLD_MAX_MS = 30_000
 
+# Assistant reply budget for run_stimulus_protocol (workspace token rule, 20 KB).
+# Per-burst rows over this are written to a file; the tool reply stays the summary.
+STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES = 20_000
+
+# Area records return this name. The cortical-area update API applies only the
+# field below (other neuron_* names are accepted under the returned name).
+_BURST_ENGINE_RETURNED_KEY = "neuron_burst_engine_active"
+_BURST_ENGINE_UPDATE_KEY = "burst_engine_active"
+
+
+def _json_utf8_size(payload: Any) -> int:
+    """UTF-8 size of a JSON object, using the same spacing as a typical tool reply."""
+    return len(json.dumps(payload).encode("utf-8"))
+
+
+def _write_stimulus_detail(detail: dict[str, Any], prefix: str) -> str:
+    """Write stimulus detail JSON to a new file and return its path.
+
+    Same file the protocol reply uses for rows that do not fit in the tool
+    result: a temp JSON file, path returned to the caller, nothing inlined.
+    """
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        prefix=prefix,
+        suffix=".json",
+        delete=False,
+    ) as handle:
+        json.dump(detail, handle)
+        return handle.name
+
+
+def _write_stimulus_protocol_detail(detail: dict[str, Any]) -> str:
+    """Write per-burst protocol detail to a new file and return its path."""
+    return _write_stimulus_detail(detail, "feagi-stimulus-protocol-")
+
+
+def _compact_schedule_stimulus_reply(
+    result: dict[str, Any],
+    entry_potentials: list[float | None],
+    *,
+    detail: bool,
+) -> dict[str, Any]:
+    """Drop FEAGI's per-entry ``applied_potentials`` echo from a schedule receipt.
+
+    Every requested potential is still compared (see
+    :func:`feagi_mcp.stimulus_hold.collect_entry_potential_mismatches`). The reply
+    keeps the receipt fields, including the burst range ``start_burst`` and
+    ``end_burst``, and adds counts plus the first mismatches. The full echo and
+    every mismatch are written to ``detail_path`` only when ``detail`` is true.
+    A response that is not a schedule receipt (no ``schedule_id``, no echo) is
+    returned unchanged.
+    """
+    if "schedule_id" not in result and "applied_potentials" not in result:
+        return result
+    summary = collect_entry_potential_mismatches(entry_potentials, result)
+    reply = {key: value for key, value in result.items() if key != "applied_potentials"}
+    reply["entries"] = summary["entries"]
+    reply["scheduled"] = summary["scheduled"]
+    reply["verified"] = summary["verified"]
+    reply["mismatched"] = summary["mismatched"]
+    shown = summary["mismatches"][:MAX_POTENTIAL_MISMATCHES_LISTED]
+    if shown:
+        reply["mismatches"] = shown
+    if detail:
+        echoed = result.get("applied_potentials")
+        reply["detail_path"] = _write_stimulus_detail(
+            {
+                "applied_potentials": echoed,
+                "entry_potentials": entry_potentials,
+                "mismatches": summary["mismatches"],
+            },
+            "feagi-stimulus-schedule-",
+        )
+    return reply
+
+
+def _map_burst_engine_update(
+    updates: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Map ``neuron_burst_engine_active`` onto the field the update API applies.
+
+    FEAGI accepts other neuron parameters under the name area records return
+    (``neuron_leak_coefficient`` and the rest) and under the stored name. The
+    burst-engine flag is the exception: the update matcher stores
+    ``burst_engine_active`` and ignores ``neuron_burst_engine_active``, then
+    answers HTTP 200. Sending the returned name is a success that changes
+    nothing. Both names with different values is an error. On error the
+    original ``updates`` is returned unused.
+    """
+    if _BURST_ENGINE_RETURNED_KEY not in updates:
+        return updates, None
+    returned = updates[_BURST_ENGINE_RETURNED_KEY]
+    if not isinstance(returned, bool):
+        return updates, {
+            "error": "invalid_burst_engine_active",
+            "message": (
+                f"{_BURST_ENGINE_RETURNED_KEY} must be true or false; got {returned!r}. "
+                f"The update API applies {_BURST_ENGINE_UPDATE_KEY}."
+            ),
+        }
+    if _BURST_ENGINE_UPDATE_KEY in updates and updates[_BURST_ENGINE_UPDATE_KEY] != returned:
+        stored = updates[_BURST_ENGINE_UPDATE_KEY]
+        return updates, {
+            "error": "conflicting_burst_engine_active",
+            "message": (
+                f"{_BURST_ENGINE_RETURNED_KEY} is {returned!r} but "
+                f"{_BURST_ENGINE_UPDATE_KEY} is {stored!r}. Pass one. "
+                f"The update API applies {_BURST_ENGINE_UPDATE_KEY}."
+            ),
+        }
+    mapped = {key: value for key, value in updates.items() if key != _BURST_ENGINE_RETURNED_KEY}
+    mapped[_BURST_ENGINE_UPDATE_KEY] = returned
+    return mapped, None
+
+
+def _fit_stimulus_protocol_reply(
+    summary: dict[str, Any],
+    bursts: list[dict[str, Any]] | None,
+    voxel_counts: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Keep a protocol reply under the budget. Per-burst rows over it go to a file.
+
+    ``bursts is None`` is the compact default: per-step, per-area counts. A requested
+    per-burst payload is inlined only when the combined reply fits; otherwise the reply
+    stays the summary and ``detail_path`` names the file.
+    """
+    areas = {area: dict(stats) for area, stats in summary["areas"].items()}
+    reply = {**summary, "areas": areas}
+    if bursts is None:
+        reply["compact"] = True
+    else:
+        reply["bursts"] = bursts
+        for area, counts in (voxel_counts or {}).items():
+            reply["areas"].setdefault(area, {})["voxel_counts"] = counts
+    if _json_utf8_size(reply) <= STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES:
+        return reply
+
+    slim_areas = {area: dict(stats) for area, stats in summary["areas"].items()}
+    slim: dict[str, Any] = {**summary, "areas": slim_areas}
+    spilled: dict[str, Any] = {}
+    if bursts is not None:
+        spilled["bursts"] = bursts
+        spilled["voxel_counts"] = voxel_counts or {}
+    missed = slim.get("bursts_missed")
+    if isinstance(missed, list) and _json_utf8_size(slim) > STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES:
+        spilled["bursts_missed"] = missed
+        slim["bursts_missed_count"] = len(missed)
+        if missed:
+            slim["bursts_missed_first"] = missed[0]
+            slim["bursts_missed_last"] = missed[-1]
+        del slim["bursts_missed"]
+    steps = slim.get("steps")
+    if isinstance(steps, list) and _json_utf8_size(slim) > STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES:
+        spilled["steps"] = steps
+        slim["step_count"] = len(steps)
+        del slim["steps"]
+    if spilled:
+        slim["detail_path"] = _write_stimulus_protocol_detail(spilled)
+    if bursts is None:
+        slim["compact"] = True
+    return slim
+
 
 def _is_already_exists_error(result: dict[str, Any]) -> bool:
     """True when a create call failed because the name is already taken (HTTP 409)."""
@@ -1376,9 +1613,8 @@ class FeagiClient:
         headers = {"X-FEAGI-Agent-Id": agent_id} if agent_id else {}
         self._client = httpx.AsyncClient(timeout=timeout, headers=headers)
         self._fire_history_refs: dict[str, int] = {}
-        self._holds: dict[str, dict[str, Any]] = {}
-        # label -> schedule ids (client-side bookkeeping of ids FEAGI returned)
-        self._schedule_labels: dict[str, list[int]] = {}
+        # schedule id -> window of a hold this server started (verification only)
+        self._holds: dict[int, dict[str, Any]] = {}
         self._recordings: dict[str, dict[str, Any]] = {}
 
     async def close(self) -> None:
@@ -2625,7 +2861,9 @@ class FeagiClient:
 
     async def fetch_synapse_edges(self, area_id: str, direction: str) -> list[Any] | None:
         """All realized synapse edges of one area, or None when they cannot be read."""
-        listing = await self.list_area_synapses(area_id, direction=direction, view="edges")
+        listing = await self.list_area_synapses(
+            area_id, direction=direction, view="edges", all_edges=True
+        )
         if not isinstance(listing, dict) or listing.get("error"):
             return None
         synapses = listing.get("synapses")
@@ -2672,14 +2910,28 @@ class FeagiClient:
         include_child_regions: bool = True,
         compact: bool = False,
         synapse_counts: bool = True,
+        include_rules: bool = False,
+        area: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> dict[str, Any]:
         """Members, boundary and ``[src, dst]`` edges of one brain region.
 
         Fetches regions, the mapping graph and area names concurrently, then computes
         the view locally (see ``region_circuit.summarize_region_circuit``). With
-        ``compact`` the view is names, dimensions, mapping rules and synapse counts only
-        (see ``compact_views.compact_region``).
+        ``compact`` the view is names and dimensions plus paged edge summary rows (see
+        ``compact_views.compact_region``); ``include_rules``, ``area`` (a cortical id; the
+        server tool layer resolves names), ``limit`` and ``offset`` apply to that view only.
+        Synapse counts are read for the returned page's edges only.
         """
+        if not compact and (include_rules or area is not None or limit is not None or offset):
+            return {"error": "include_rules, area, limit and offset apply only with compact=True"}
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+        ):
+            return {"error": "limit must be a positive integer"}
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            return {"error": "offset must be a non-negative integer"}
         regions, cortical_map, names = await asyncio.gather(
             self.get_regions_members(),
             self.get_cortical_map_detailed(),
@@ -2701,14 +2953,30 @@ class FeagiClient:
         counts, note = None, None
         if synapse_counts:
             try:
-                members = set(region_member_ids(regions, region_id, include_child_regions))
+                page_pairs = region_page_pairs(
+                    regions,
+                    cortical_map,
+                    region_id,
+                    include_child_regions,
+                    include_rules=include_rules,
+                    area_id=area,
+                    limit=limit,
+                    offset=offset,
+                )
             except KeyError:
-                members = set()
-            counts, note = await edge_synapse_counts(
-                region_edge_pairs(cortical_map, members), self.fetch_synapse_edges
-            )
+                page_pairs = []
+            counts, note = await edge_synapse_counts(page_pairs, self.fetch_synapse_edges)
         view = compact_region(
-            regions, cortical_map, names, region_id, include_child_regions, counts
+            regions,
+            cortical_map,
+            names,
+            region_id,
+            include_child_regions,
+            counts,
+            include_rules=include_rules,
+            area_id=area,
+            limit=limit,
+            offset=offset,
         )
         if note:
             view["synapse_count_note"] = note
@@ -3472,17 +3740,24 @@ class FeagiClient:
         tail_bursts: int = 0,
         mode: str = "force_fire",
         repeat: int = 1,
-        compact: bool = False,
+        compact: bool = True,
         potential: float | None = None,
     ) -> dict[str, Any]:
-        """Present a timed stimulus sequence and record per-burst firing.
+        """Present a timed stimulus sequence and record firing.
+
+        Posts are wall-clock: at a high burst rate they land on only some bursts.
+        For a burst-exact trial use ``schedule_stimulus`` together with ``record_spikes``.
+
+        The default reply (``compact=True``) is a summary per step and per area. Per-burst
+        rows are returned only when ``compact=False``, and only while the reply stays under
+        ``STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES``; a larger detail payload is written to a
+        file and the reply carries ``detail_path``.
 
         ``potential`` (finite, > 0, default None = server default) is the one membrane potential
         every forced neuron of every step fires with.
 
         ``repeat`` runs the step list that many times in a row (the tail follows the last
-        repeat). ``compact`` returns per-step, per-area fire counts instead of per-voxel
-        counts and per-burst rows.
+        repeat).
 
         Each step holds for ``bursts`` bursts; on every new burst counter value
         all of the step's stimuli are POSTed as one ``manual_stimulation``
@@ -3511,7 +3786,7 @@ class FeagiClient:
         tail_bursts: int,
         mode: str,
         repeat: int = 1,
-        compact: bool = False,
+        compact: bool = True,
         potential: float | None = None,
     ) -> dict[str, Any]:
         if not steps:
@@ -3672,42 +3947,43 @@ class FeagiClient:
         step_rows = []
         for idx, step in enumerate(steps):
             bursts_posted = step_posts.get(idx, [])
-            row = {
-                "step": idx,
-                "label": step.get("label"),
-                "first_burst": bursts_posted[0] if bursts_posted else None,
-                "last_burst": bursts_posted[-1] if bursts_posted else None,
-                "bursts_posted": len(bursts_posted),
-            }
-            if compact:
-                row["fires"] = per_step.get(idx, {})
-            step_rows.append(row)
-        result: dict[str, Any] = {
+            step_rows.append(
+                {
+                    "step": idx,
+                    "label": step.get("label"),
+                    "first_burst": bursts_posted[0] if bursts_posted else None,
+                    "last_burst": bursts_posted[-1] if bursts_posted else None,
+                    "bursts_posted": len(bursts_posted),
+                    "fires": per_step.get(idx, {}),
+                }
+            )
+        summary_areas = {
+            area: {"firing_bursts": stats["firing_bursts"]} for area, stats in area_stats.items()
+        }
+        summary: dict[str, Any] = {
             "success": done >= wanted and not errors,
             "steps": step_rows,
-            "areas": area_stats,
+            "areas": summary_areas,
             "bursts_missed": missed,
             "bursts_run": done,
             "bursts_requested": wanted,
             "burst_interval_seconds": interval,
         }
         if applied is not None:
-            result["applied_potential"] = applied
-        if not compact:
-            result["bursts"] = burst_rows
-        if compact:
-            for stats in area_stats.values():
-                stats.pop("voxel_counts", None)
-            result["compact"] = True
+            summary["applied_potential"] = applied
         if repeat > 1:
-            result["repeat"] = repeat
+            summary["repeat"] = repeat
         if errors:
-            result["error"] = errors[0]
+            summary["error"] = errors[0]
         elif done < wanted:
-            result["error"] = "protocol timed out before all bursts were run"
+            summary["error"] = "protocol timed out before all bursts were run"
         if capped:
-            result["capped_at_ms"] = STIMULATION_HOLD_MAX_MS
-        return result
+            summary["capped_at_ms"] = STIMULATION_HOLD_MAX_MS
+        detail_rows = None if compact else burst_rows
+        detail_voxels = (
+            None if compact else {area: stats["voxel_counts"] for area, stats in area_stats.items()}
+        )
+        return _fit_stimulus_protocol_reply(summary, detail_rows, detail_voxels)
 
     async def stimulate_area(
         self,
@@ -4022,26 +4298,34 @@ class FeagiClient:
         max_runs: int = 20,
         background: bool = False,
         modal_summary: bool = False,
+        start_at_burst: int | None = None,
     ) -> dict[str, Any]:
         """Burst-exact firing of ``areas`` (ids or names) for ``bursts`` bursts.
 
         ``modal_summary`` adds each area's ``modal_pattern`` (see :mod:`spike_record`).
+        ``start_at_burst`` (absolute burst number) is the first burst recorded, for example the
+        ``start_burst`` of a ``schedule_stimulus`` receipt. A start older than the Fire Ledger
+        window (or never recorded for an area) is refused with an error.
 
-        See :mod:`feagi_mcp.spike_record`. Returns a compact summary; spikes go to
-        ``csv_path`` when given. A foreground call is refused when the window would outlast
-        ``FOREGROUND_BUDGET_S``; ``background=True`` returns a ``recording_id`` at once and
-        :meth:`get_spike_recording` returns the same summary when the window has passed.
+        See :mod:`feagi_mcp.spike_record`. Returns per-area totals (spike count, active
+        bursts, run-length stats, and, with ``modal_summary``, distinct patterns plus the
+        top patterns with counts). ``max_runs`` caps inlined run lists, not those stats.
+        A reply over the assistant budget omits the lists, sets ``truncated``, and writes
+        the full runs and patterns to ``detail_path``. Spikes go to ``csv_path`` when given.
+        A foreground call is refused when the window would outlast ``FOREGROUND_BUDGET_S``;
+        ``background=True`` returns a ``recording_id`` at once and :meth:`get_spike_recording`
+        returns the same summary when the window has passed.
         """
         try:
             ids, expanded, problem = await self.resolve_spike_areas(areas)
             if problem:
                 return {"success": False, "error": problem}
-            problem = validate_record_args(ids, bursts, max_runs)
+            problem = validate_record_args(ids, bursts, max_runs, start_at_burst)
             if problem:
                 return {"success": False, "error": problem}
             if background:
                 return self._start_spike_recording(
-                    ids, expanded, bursts, csv_path, max_runs, modal_summary
+                    ids, expanded, bursts, csv_path, max_runs, modal_summary, start_at_burst
                 )
             result = await record_spikes_window(
                 self,
@@ -4051,6 +4335,7 @@ class FeagiClient:
                 max_runs,
                 budget_s=FOREGROUND_BUDGET_S,
                 modal=modal_summary,
+                start_at_burst=start_at_burst,
             )
             if expanded:
                 result["regions_expanded"] = expanded
@@ -4067,6 +4352,7 @@ class FeagiClient:
         csv_path: str | None,
         max_runs: int,
         modal_summary: bool = False,
+        start_at_burst: int | None = None,
     ) -> dict[str, Any]:
         """Register a background recording and start its task."""
         state: dict[str, Any] = {
@@ -4076,6 +4362,8 @@ class FeagiClient:
             "bursts_requested": bursts,
             "_cancel": asyncio.Event(),
         }
+        if start_at_burst is not None:
+            state["start_at_burst"] = start_at_burst
         if expanded:
             state["regions_expanded"] = expanded
 
@@ -4089,6 +4377,7 @@ class FeagiClient:
                     max_runs,
                     cancel=state["_cancel"],
                     modal=modal_summary,
+                    start_at_burst=start_at_burst,
                 )
                 if expanded:
                     result["regions_expanded"] = expanded
@@ -4143,65 +4432,114 @@ class FeagiClient:
         area: str,
         voxels: list[list[int]],
         duration_s: float,
-        start_delay_s: float = 0.0,
-        background: bool = False,
-        verify: bool = True,
         potential: float | None = None,
         label: str | None = None,
+        start_delay_s: float = 0.0,
     ) -> dict[str, Any]:
-        """Hold ``voxels`` of ``area`` firing for ``duration_s`` (see :mod:`stimulus_hold`).
+        """Hold ``voxels`` of ``area`` firing on every burst for ``duration_s`` (returns at once).
 
-        ``potential`` (finite, > 0; None = server default) is the one potential for every post.
-        ``label`` groups holds so :meth:`cancel_stimulus` / :meth:`renew_stimulus` act on all.
+        One ``POST /v1/simulation/stimulus_schedule`` (single entry at offset D, ``repeat``
+        period 1, ``repeat_bursts`` = ``duration_s`` in bursts); FEAGI fires and ends the hold
+        inside its burst loop (see :mod:`stimulus_hold`). ``hold_id`` is the schedule id.
+        ``start_delay_s`` (>= 0) becomes D whole bursts at the live burst interval (rounded
+        up); the receipt's ``start_burst`` must be at least the burst counter read before the
+        request plus D, otherwise the schedule is cancelled and the call errors.
+        ``potential`` (finite, > 0; None = server default) is the one potential for every
+        burst. ``label`` groups holds for :meth:`cancel_stimulus` / :meth:`renew_stimulus`.
+        An echo that does not match (older FEAGI) cancels the schedule and is an error.
         """
         try:
             bad = validate_potential(potential) or validate_label(label)
             if bad:
                 return {"success": False, "error": bad}
-            norm = validate_hold_args(voxels, duration_s, start_delay_s, background)
+            norm = validate_hold_args(voxels, duration_s, start_delay_s)
             if isinstance(norm, str):
                 return {"success": False, "error": norm}
             clean, duration, delay = norm
-            (area_id,), problem = await self._resolve_area_refs(area)
+            (area_id,), problem = await self._resolve_known_areas(area)
             if problem:
                 return {"success": False, "error": problem}
-            state = new_hold_state(area_id, clean, duration, label)
-            self._holds[state["hold_id"]] = state
-            prune_finished(self._holds, MAX_FINISHED_RECORDS)
-            run = run_hold(self, state, area_id, clean, duration, delay, verify, potential)
-            if background:
-                state["_task"] = asyncio.create_task(run)
-                return {**hold_summary(state), "background": True}
-            return await run
+            config = await self.get_burst_engine_config()
+            interval = config.get("burst_interval_seconds") if isinstance(config, dict) else None
+            bursts, problem = bursts_for_seconds(duration, interval)
+            if problem:
+                return {"success": False, "error": problem}
+            delay_bursts, problem = bursts_for_seconds(delay, interval, minimum=0)
+            if problem:
+                return {"success": False, "error": problem}
+            counter = (await self.get_burst_counter()).get("burst_counter")
+            if not isinstance(counter, int):
+                return {"success": False, "error": "burst counter unavailable"}
+            entry: dict[str, Any] = {
+                "burst_offset": delay_bursts,
+                "stimulation": {area_id: clean},
+            }
+            if potential is not None:
+                entry["potential"] = float(potential)
+            request: dict[str, Any] = {
+                "entries": [entry],
+                "repeat": {"period_bursts": 1},
+                "repeat_bursts": bursts,
+            }
+            scheduled = await self._post_stimulus_schedule(
+                request, potential, label, bursts, counter + delay_bursts
+            )
+            if not scheduled.get("success"):
+                return scheduled
+            remember_hold(self._holds, window_record(scheduled, area_id, bursts, delay_bursts))
+            out: dict[str, Any] = {
+                "success": True,
+                "hold_id": scheduled["schedule_id"],
+                "area_id": area_id,
+                "start_burst": scheduled["start_burst"],
+                "end_burst": scheduled["end_burst"],
+                "bursts": bursts,
+                "start_delay_bursts": delay_bursts,
+            }
+            if scheduled.get("label") is not None:
+                out["label"] = scheduled["label"]
+            if scheduled.get("applied_potential") is not None:
+                out["applied_potential"] = scheduled["applied_potential"]
+            return out
         except Exception as e:
             logger.error(f"hold_stimulus failed: {e}")
             return {"success": False, "error": str(e)}
 
-    async def get_stimulus_hold(
-        self, hold_id: str | None = None, cancel: bool = False
-    ) -> dict[str, Any]:
-        """Summary of one hold (or the list of holds); ``cancel`` stops a running hold."""
-        if hold_id is None:
-            return {
-                "holds": [
-                    {
-                        "hold_id": h["hold_id"],
-                        "state": h["state"],
-                        "area_id": h["area_id"],
-                        **({"label": h["label"]} if "label" in h else {}),
-                    }
-                    for h in self._holds.values()
-                ]
-            }
-        state = self._holds.get(hold_id)
-        if state is None:
-            return {"error": f"unknown hold_id {hold_id}", "known": list(self._holds)}
-        if cancel and state["state"] in ACTIVE_STATES:
-            state["_cancel"].set()
-            task = state.get("_task")
-            if task is not None:
-                await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
-        return hold_summary(state)
+    async def get_stimulus_hold(self, hold_id: int | None = None) -> dict[str, Any]:
+        """Read-only state of one hold (by schedule id), or of every hold this server started.
+
+        State comes from ``GET /v1/simulation/stimulus_schedule`` (``active``) and, for a hold
+        that is no longer listed, the burst counter against the recorded end (``finished`` or
+        ``ended_early``). A hold id FEAGI still lists but this server never started (for example
+        after a restart) is read from the listing alone.
+        """
+        try:
+            if hold_id is not None and (
+                isinstance(hold_id, bool) or not isinstance(hold_id, int) or hold_id < 0
+            ):
+                return {"error": "hold_id must be an int >= 0"}
+            listing = await self.get_stimulus_schedule()
+            rows = listing.get("schedules")
+            if not isinstance(rows, list):
+                return {"error": "could not read the stimulus schedules", "response": listing}
+            live = {r["schedule_id"]: r for r in rows if isinstance(r, dict) and "schedule_id" in r}
+            counter = (await self.get_burst_counter()).get("burst_counter")
+            burst = counter if isinstance(counter, int) else None
+            if hold_id is None:
+                return {
+                    "holds": [
+                        {"hold_id": hid, **hold_state(rec, live.get(hid), burst)}
+                        for hid, rec in self._holds.items()
+                    ]
+                }
+            record = self._holds.get(hold_id)
+            row = live.get(hold_id)
+            if record is None and row is None:
+                return {"error": f"unknown hold_id {hold_id}", "known": list(self._holds)}
+            return {"hold_id": hold_id, **hold_state(record, row, burst)}
+        except Exception as e:
+            logger.error(f"get_stimulus_hold failed: {e}")
+            return {"error": str(e)}
 
     async def schedule_stimulus(
         self,
@@ -4209,6 +4547,8 @@ class FeagiClient:
         repeat_period_bursts: int | None = None,
         potential: float | None = None,
         label: str | None = None,
+        repeat_bursts: int | None = None,
+        detail: bool = False,
     ) -> dict[str, Any]:
         """Schedule force-fire stimulation at burst offsets.
 
@@ -4217,20 +4557,38 @@ class FeagiClient:
         ``entries`` is ``[{"burst_offset": int >= 0, "stimuli": [{"area_id", "coordinates"}]}]``;
         areas may be ids or exact names. FEAGI resolves offsets to absolute bursts when it
         accepts the request (offset 0 is the next burst) and fires every area of one entry on the
-        same burst. Returns ``{schedule_id, start_burst, end_burst}``; ``end_burst`` is ``None``
-        for a repeating schedule.
+        same burst. Returns ``{schedule_id, start_burst, end_burst, repeat_until_burst, label}``
+        plus potential counts (``entries``, ``scheduled``, ``verified``, ``mismatched``) and the
+        first mismatches. ``start_burst`` and ``end_burst`` are the burst range; ``end_burst`` is
+        ``None`` for a repeating schedule without ``repeat_bursts``. The per-entry
+        ``applied_potentials`` echo is not included.
 
         An entry fires once; a ``bursts`` key is rejected (FEAGI has no per-entry duration).
 
         ``repeat_period_bursts`` (optional, int > the largest ``burst_offset``) replays the
-        entries at ``offset + k * period`` until ``cancel_stimulus``.
+        entries at ``offset + k * period`` until cancelled or until the repeat end.
+        ``repeat_bursts`` (optional, int >= 1, needs ``repeat_period_bursts``) ends the repeat
+        after that many bursts counted from the first entry's burst; FEAGI enforces the end.
 
-        ``potential`` (finite, > 0; None = server default) is sent as ``potential`` on every
-        schedule entry (one value per entry, none per voxel). FEAGI reports it as
-        ``applied_potential``; a missing or different value is an error (older FEAGI).
+        ``potential`` (finite, > 0; None = server default) is the call-level value sent on every
+        entry that has no ``potential`` of its own. An entry may carry its own optional
+        ``potential`` (same rules), which overrides the call-level one for that entry; with
+        neither, the entry omits it (server default). One value per entry, none per voxel. FEAGI
+        echoes ``applied_potential`` (the first entry) and, when the server supports it,
+        ``applied_potentials`` (one value per entry, same order). A missing or different first
+        value is an error (older FEAGI). When ``applied_potentials`` is present, every entry that
+        requested a potential is checked against it; a missing list leaves later entries
+        unchecked. The reply reports the counts and the first mismatches
+        (``MAX_POTENTIAL_MISMATCHES_LISTED``) and leaves the list out.
 
-        ``label`` (optional) is remembered with the returned ``schedule_id`` in this server so
-        :meth:`cancel_stimulus` can cancel every schedule of one label; FEAGI itself knows ids only.
+        ``detail`` (default false) writes that per-entry echo and every mismatch to a JSON file.
+        The reply then carries ``detail_path``. No file is written unless ``detail`` is true.
+
+        ``label`` (optional) is stored by FEAGI with the schedule so :meth:`cancel_stimulus` and
+        :meth:`renew_stimulus` can act on every schedule of one label.
+
+        A receipt that does not echo ``repeat_bursts``, ``label`` or ``potential`` (older FEAGI)
+        cancels the schedule and is an error.
         """
         try:
             bad = validate_potential(potential) or validate_label(label)
@@ -4244,6 +4602,18 @@ class FeagiClient:
                 or repeat_period_bursts < 1
             ):
                 return {"success": False, "error": "repeat_period_bursts must be an int >= 1"}
+            if repeat_bursts is not None:
+                if (
+                    isinstance(repeat_bursts, bool)
+                    or not isinstance(repeat_bursts, int)
+                    or repeat_bursts < 1
+                ):
+                    return {"success": False, "error": "repeat_bursts must be an int >= 1"}
+                if repeat_period_bursts is None:
+                    return {
+                        "success": False,
+                        "error": "repeat_bursts needs repeat_period_bursts",
+                    }
             refs: list[str] = []
             for i, entry in enumerate(entries):
                 if not isinstance(entry, dict):
@@ -4262,6 +4632,9 @@ class FeagiClient:
                         "success": False,
                         "error": f"entries[{i}].burst_offset must be an int >= 0",
                     }
+                entry_bad = validate_potential(entry.get("potential"))
+                if entry_bad:
+                    return {"success": False, "error": f"entries[{i}].{entry_bad}"}
                 stimuli = entry.get("stimuli")
                 if not isinstance(stimuli, list) or not stimuli:
                     return {
@@ -4303,8 +4676,12 @@ class FeagiClient:
                     "burst_offset": entry["burst_offset"],
                     "stimulation": payload,
                 }
-                if potential is not None:
-                    item["potential"] = float(potential)
+                # An entry's own potential overrides the call-level one; neither = server default.
+                effective = entry.get("potential")
+                if effective is None:
+                    effective = potential
+                if effective is not None:
+                    item["potential"] = float(effective)
                 body.append(item)
             request: dict[str, Any] = {"entries": body}
             if repeat_period_bursts is not None:
@@ -4316,48 +4693,102 @@ class FeagiClient:
                         f"than the largest burst_offset ({last_offset})",
                     }
                 request["repeat"] = {"period_bursts": repeat_period_bursts}
-            response = await self._client.post(
-                f"{self.base_url}/v1/simulation/stimulus_schedule", json=request
+            if repeat_bursts is not None:
+                request["repeat_bursts"] = repeat_bursts
+            # ``applied_potential`` is the first entry. ``applied_potentials``, when present,
+            # is checked against every entry that requested a potential. The list stays out
+            # of the reply; ``detail`` writes it to a file.
+            entry_potentials = [item.get("potential") for item in body]
+            posted = await self._post_stimulus_schedule(
+                request,
+                body[0].get("potential"),
+                label,
+                repeat_bursts,
+                entry_potentials=entry_potentials,
             )
-            if response.status_code == 200:
-                out = {"success": True, **_as_json_dict(response.json())}
-                unapplied = check_applied_potential(potential, out)
-                if unapplied:
-                    return {**out, "success": False, "error": unapplied}
-                sid = out.get("schedule_id")
-                if label is not None and isinstance(sid, int):
-                    self._schedule_labels.setdefault(label.strip(), []).append(sid)
-                    out["label"] = label.strip()
-                return out
+            return _compact_schedule_stimulus_reply(posted, entry_potentials, detail=detail)
+        except Exception as e:
+            logger.error(f"schedule_stimulus failed: {e}")
+            return {"success": False, "error": str(e)}
+
+    async def _post_stimulus_schedule(
+        self,
+        request: dict[str, Any],
+        potential: float | None,
+        label: str | None,
+        repeat_bursts: int | None,
+        min_start_burst: int | None = None,
+        entry_potentials: list[float | None] | None = None,
+    ) -> dict[str, Any]:
+        """POST a schedule, verify FEAGI's echo, and cancel the schedule when it does not match."""
+        if label is not None:
+            request["label"] = label.strip()
+        response = await self._client.post(
+            f"{self.base_url}/v1/simulation/stimulus_schedule", json=request
+        )
+        if response.status_code != 200:
             return {
                 "success": False,
                 "error": f"HTTP {response.status_code}",
                 "message": response.text,
             }
-        except Exception as e:
-            logger.error(f"schedule_stimulus failed: {e}")
-            return {"success": False, "error": str(e)}
+        out = {"success": True, **_as_json_dict(response.json())}
+        mismatch = check_schedule_echo(
+            out,
+            label=label,
+            repeat_bursts=repeat_bursts,
+            potential=potential,
+            min_start_burst=min_start_burst,
+            entry_potentials=entry_potentials,
+        )
+        if mismatch is None:
+            return out
+        failed = {**out, "success": False, "error": mismatch}
+        sid = out.get("schedule_id")
+        if not isinstance(sid, int) or isinstance(sid, bool):
+            failed["cancel_error"] = "the receipt has no schedule_id to cancel"
+            return failed
+        cancelled = await self._client.delete(
+            f"{self.base_url}/v1/simulation/stimulus_schedule/{sid}"
+        )
+        if cancelled.status_code == 200:
+            failed["schedule_cancelled"] = True
+        else:
+            failed["schedule_cancelled"] = False
+            failed["cancel_error"] = f"HTTP {cancelled.status_code}: {cancelled.text}"
+        return failed
 
     async def cancel_stimulus(
         self, schedule_id: int | None = None, label: str | None = None
     ) -> dict[str, Any]:
-        """Cancel one schedule by id, or every hold and schedule of one ``label``.
+        """Cancel one schedule or hold by id, or every schedule and hold of one ``label``.
 
-        An id cancels the unfired entries (``DELETE .../stimulus_schedule/{id}``). A label
-        cancels the running ``hold_stimulus`` holds with that label and deletes each schedule
-        registered under it by ``schedule_stimulus``; schedules that already finished (HTTP
-        404) are reported as ``already_finished``. Give exactly one of the two.
+        An id cancels the entries not yet fired (``DELETE .../stimulus_schedule/{id}``; 404 when
+        the schedule is no longer active). A label calls ``DELETE .../stimulus_schedule?label=``
+        and returns ``{label, cancelled: [ids]}``, empty when none had the label. Give exactly
+        one of the two.
         """
         try:
             if (schedule_id is None) == (label is None):
                 return {"success": False, "error": "give exactly one of schedule_id or label"}
             if label is not None:
-                return await self._cancel_stimulus_label(label)
-            if isinstance(schedule_id, bool) or not isinstance(schedule_id, int) or schedule_id < 0:
-                return {"success": False, "error": "schedule_id must be an int >= 0"}
-            response = await self._client.delete(
-                f"{self.base_url}/v1/simulation/stimulus_schedule/{schedule_id}"
-            )
+                bad = validate_label(label)
+                if bad:
+                    return {"success": False, "error": bad}
+                response = await self._client.delete(
+                    f"{self.base_url}/v1/simulation/stimulus_schedule",
+                    params={"label": label.strip()},
+                )
+            else:
+                if (
+                    isinstance(schedule_id, bool)
+                    or not isinstance(schedule_id, int)
+                    or schedule_id < 0
+                ):
+                    return {"success": False, "error": "schedule_id must be an int >= 0"}
+                response = await self._client.delete(
+                    f"{self.base_url}/v1/simulation/stimulus_schedule/{schedule_id}"
+                )
             if response.status_code == 200:
                 return {"success": True, **_as_json_dict(response.json())}
             return {
@@ -4369,84 +4800,69 @@ class FeagiClient:
             logger.error(f"cancel_stimulus failed: {e}")
             return {"success": False, "error": str(e)}
 
-    async def _cancel_stimulus_label(self, label: str) -> dict[str, Any]:
-        """Cancel the active holds and the registered schedules of ``label``."""
-        bad = validate_label(label)
-        if bad:
-            return {"success": False, "error": bad}
-        key = label.strip()
-        holds = [h for h in self._holds.values() if h.get("label") == key]
-        cancelled_holds: list[str] = []
-        for h in holds:
-            if h["state"] in ACTIVE_STATES:
-                h["_cancel"].set()
-                task = h.get("_task")
-                if task is not None:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
-                cancelled_holds.append(h["hold_id"])
-        cancelled: list[int] = []
-        finished: list[int] = []
-        errors: list[dict[str, Any]] = []
-        for sid in self._schedule_labels.get(key, []):
-            response = await self._client.delete(
-                f"{self.base_url}/v1/simulation/stimulus_schedule/{sid}"
-            )
-            if response.status_code == 200:
-                cancelled.append(sid)
-            elif response.status_code == 404:
-                finished.append(sid)
-            else:
-                errors.append({"schedule_id": sid, "error": f"HTTP {response.status_code}"})
-        if not errors:
-            self._schedule_labels.pop(key, None)
-        if not holds and not cancelled and not finished and not errors:
-            return {
-                "success": False,
-                "error": f"no hold or schedule with label {key!r}",
-                "known_labels": sorted(
-                    {h["label"] for h in self._holds.values() if "label" in h}
-                    | set(self._schedule_labels)
-                ),
-            }
-        return {
-            "success": not errors,
-            "label": key,
-            "holds_cancelled": cancelled_holds,
-            "holds_not_active": [
-                h["hold_id"] for h in holds if h["hold_id"] not in cancelled_holds
-            ],
-            "schedules_cancelled": cancelled,
-            "schedules_already_finished": finished,
-            "schedule_errors": errors,
-        }
+    async def renew_stimulus(
+        self,
+        seconds: float,
+        schedule_id: int | None = None,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Move the end of bounded repeating schedules to ``seconds`` from now.
 
-    async def renew_stimulus(self, label: str, seconds: float) -> dict[str, Any]:
-        """Make every running or pending hold of ``label`` last ``seconds`` more from now."""
+        ``POST .../stimulus_schedule/{id}/renew`` or ``POST .../stimulus_schedule/renew`` with
+        the label; ``seconds`` becomes whole bursts at the current burst interval. Returns
+        FEAGI's per-schedule ``results`` (a schedule with no repeat end reports ``renewed:
+        false`` with the reason). 404 (no active schedule matches) is an error. Give exactly one
+        of ``schedule_id`` or ``label``.
+        """
         try:
+            if (schedule_id is None) == (label is None):
+                return {"success": False, "error": "give exactly one of schedule_id or label"}
             bad = validate_label(label)
-            if bad or label is None:
-                return {"success": False, "error": bad or "label is required"}
-            key = label.strip()
-            holds = [h for h in self._holds.values() if h.get("label") == key]
-            if not holds:
-                return {"success": False, "error": f"no hold with label {key!r}"}
-            renewed: list[str] = []
-            skipped: list[dict[str, str]] = []
-            for h in holds:
-                err = renew_hold(h, seconds)
-                if err is None:
-                    renewed.append(h["hold_id"])
-                elif err.startswith("seconds"):
-                    return {"success": False, "error": err}
-                else:
-                    skipped.append({"hold_id": h["hold_id"], "reason": err})
-            return {
-                "success": bool(renewed),
-                "label": key,
-                "renewed": renewed,
-                "skipped": skipped,
-                "seconds": float(seconds),
-            }
+            if bad:
+                return {"success": False, "error": bad}
+            if schedule_id is not None and (
+                isinstance(schedule_id, bool) or not isinstance(schedule_id, int) or schedule_id < 0
+            ):
+                return {"success": False, "error": "schedule_id must be an int >= 0"}
+            if (
+                isinstance(seconds, bool)
+                or not isinstance(seconds, (int, float))
+                or not math.isfinite(seconds)
+                or not 0 < seconds <= MAX_HOLD_S
+            ):
+                return {"success": False, "error": f"seconds must be in (0, {MAX_HOLD_S:g}]"}
+            config = await self.get_burst_engine_config()
+            bursts, problem = bursts_for_seconds(
+                float(seconds),
+                config.get("burst_interval_seconds") if isinstance(config, dict) else None,
+            )
+            if problem:
+                return {"success": False, "error": problem}
+            base = f"{self.base_url}/v1/simulation/stimulus_schedule"
+            if schedule_id is not None:
+                response = await self._client.post(
+                    f"{base}/{schedule_id}/renew", json={"bursts": bursts}
+                )
+            else:
+                response = await self._client.post(
+                    f"{base}/renew", json={"label": (label or "").strip(), "bursts": bursts}
+                )
+            if response.status_code != 200:
+                return {
+                    "success": False,
+                    "error": f"HTTP {response.status_code}",
+                    "message": response.text,
+                }
+            out = _as_json_dict(response.json())
+            results = out.get("results")
+            if not isinstance(results, list):
+                return {"success": False, "error": "renew reply has no results", "response": out}
+            renewed = [r for r in results if isinstance(r, dict) and r.get("renewed") is True]
+            for r in renewed:
+                record = self._holds.get(r.get("schedule_id", -1))
+                if record is not None and isinstance(r.get("repeat_until_burst"), int):
+                    record["end_burst"] = r["repeat_until_burst"]
+            return {"success": bool(renewed), "bursts": bursts, **out}
         except Exception as e:
             logger.error(f"renew_stimulus failed: {e}")
             return {"success": False, "error": str(e)}
@@ -4486,12 +4902,89 @@ class FeagiClient:
                 errors.append(f"OPU '{name}': {e}")
         return coders, errors
 
-    async def build_circuit_from_spec(self, spec_json: str, dry_run: bool = True) -> dict[str, Any]:
-        """Build a circuit from one JSON spec (see :mod:`feagi_mcp.circuit_spec`)."""
+    async def _build_region_set(
+        self, spec: dict[str, Any], dry_run: bool, include_calls: bool
+    ) -> dict[str, Any]:
+        """Build every region in ``spec['regions']``, then the cross-region ``links``."""
+        coders, coder_errors = await self._coders_for_spec(spec)
+        report, plans, link_plan = expand_region_set(spec, coders)
+        if coder_errors:
+            report["valid"] = False
+            report["errors"] = [*coder_errors, *report["errors"]]
+            report["calls"] = []
+        report["dry_run"] = bool(dry_run)
+
+        def reply() -> dict[str, Any]:
+            """Compact dry-run reply. Apply (``dry_run`` false and valid) does not use this."""
+            calls = report.get("calls")
+            planned = (
+                calls if isinstance(calls, list) and calls else region_set_calls(plans, link_plan)
+            )
+            return present_dry_run_report(
+                report, [*plans, link_plan], planned, include_calls=include_calls
+            )
+
+        if report["valid"] and any(
+            area["properties"] for plan in plans for area in [*plan.areas, *plan.edits]
+        ):
+            schema = await self.get_area_parameter_schema()
+            if schema is None:
+                report["warnings"].append(
+                    "area properties were not checked: parameter_schema is unavailable"
+                )
+            else:
+                errs: list[str] = []
+                for plan in plans:
+                    plan_errs, plan_warns = apply_property_schema(plan, schema)
+                    errs.extend(plan_errs)
+                    report["warnings"].extend(plan_warns)
+                if errs:
+                    report["valid"] = False
+                    report["errors"].extend(errs)
+                    report["calls"] = []
+                    return reply()
+                report["calls"] = region_set_calls(plans, link_plan)
+        if report["valid"] and any(
+            plan.region and plan.region.get("coordinates_2d") is None for plan in plans
+        ):
+            regions = await self.get_regions_members()
+            if not isinstance(regions, dict) or "error" in regions:
+                report["valid"] = False
+                report["errors"].append(f"cannot place the regions: {regions}")
+                return reply()
+            placed = stamp_region_coordinates(plans, regions)
+            report["calls"] = region_set_calls(plans, link_plan)
+            report["region_coordinates_2d"] = {
+                "placed": placed,
+                "rule": "one step past the sibling regions, same row",
+            }
+        if dry_run or not report["valid"]:
+            return reply()
+        outcome = await execute_region_set(self, plans, link_plan)
+        outcome["warnings"] = report["warnings"]
+        outcome["sizing"] = report["sizing"]
+        return outcome
+
+    async def build_circuit_from_spec(
+        self, spec_json: str, dry_run: bool = True, include_calls: bool = False
+    ) -> dict[str, Any]:
+        """Build a circuit from one JSON spec (see :mod:`feagi_mcp.circuit_spec`).
+
+        A dry run returns errors and warnings in full, plus counts and placement problems.
+        The planned call list is included only when ``include_calls`` is true. A real run
+        (``dry_run`` false) is unchanged.
+        """
         try:
             spec = json.loads(spec_json) if isinstance(spec_json, str) else spec_json
         except json.JSONDecodeError as e:
-            return {"valid": False, "errors": [f"Invalid JSON: {e}"], "warnings": []}
+            return present_dry_run_report(
+                {"valid": False, "errors": [f"Invalid JSON: {e}"], "warnings": []},
+                [],
+                [],
+                include_calls=include_calls,
+            )
+        if isinstance(spec, dict) and "regions" in spec:
+            return await self._build_region_set(spec, dry_run, include_calls)
         coders, coder_errors = await self._coders_for_spec(spec)
         report, plan = expand_spec(spec, coders)
         if coder_errors:
@@ -4499,6 +4992,13 @@ class FeagiClient:
             report["errors"] = [*coder_errors, *report["errors"]]
             report["calls"] = []
         report["dry_run"] = bool(dry_run)
+
+        def reply() -> dict[str, Any]:
+            """Compact dry-run reply. Apply (``dry_run`` false and valid) does not use this."""
+            calls = report.get("calls")
+            planned = calls if isinstance(calls, list) and calls else calls_for(plan)
+            return present_dry_run_report(report, [plan], planned, include_calls=include_calls)
+
         if report["valid"] and any(a["properties"] for a in [*plan.areas, *plan.edits]):
             schema = await self.get_area_parameter_schema()
             if schema is None:
@@ -4512,14 +5012,14 @@ class FeagiClient:
                     report["valid"] = False
                     report["errors"].extend(errs)
                     report["calls"] = []
-                    return report
+                    return reply()
                 report["calls"] = calls_for(plan)
         if report["valid"] and plan.region and plan.region.get("coordinates_2d") is None:
             regions = await self.get_regions_members()
             if not isinstance(regions, dict) or "error" in regions:
                 report["valid"] = False
                 report["errors"].append(f"cannot place the region: {regions}")
-                return report
+                return reply()
             plan.region["coordinates_2d"] = auto_region_2d(
                 regions, plan.region.get("parent_region_id")
             )
@@ -4529,7 +5029,7 @@ class FeagiClient:
                 "rule": "one step past the sibling regions, same row",
             }
         if dry_run or not report["valid"]:
-            return report
+            return reply()
         outcome = await execute_plan(self, plan)
         outcome["warnings"] = report["warnings"]
         outcome["sizing"] = report["sizing"]
@@ -5372,6 +5872,9 @@ class FeagiClient:
                     ),
                 }
             updates = {**updates, "replay_trigger": trigger.strip().lower()}
+        updates, burst_problem = _map_burst_engine_update(updates)
+        if burst_problem is not None:
+            return burst_problem
         try:
             request_data = {"cortical_id": cortical_id}
             request_data.update(updates)
@@ -5928,8 +6431,8 @@ class FeagiClient:
             src_area_properties,
         ) = await asyncio.gather(
             self.get_cortical_mapping(src, dst),
-            self.list_area_synapses(src, direction="outgoing"),
-            self.list_area_synapses(dst, direction="incoming"),
+            self.list_area_synapses(src, direction="outgoing", all_edges=True),
+            self.list_area_synapses(dst, direction="incoming", all_edges=True),
             self.fetch_cortical_area_properties(dst),
             self.fetch_cortical_area_properties(src),
         )
@@ -7016,6 +7519,9 @@ class FeagiClient:
         view: str = "edges",
         limit: int | None = None,
         offset: int = 0,
+        source_neuron_id: int | None = None,
+        destination_area: str | None = None,
+        all_edges: bool = False,
     ) -> dict[str, Any]:
         """List realized synapse edges for a cortical area (not just mapping rules).
 
@@ -7030,9 +7536,21 @@ class FeagiClient:
         - **both** — two round-trips; the dict contains ``outgoing`` and
           ``incoming`` lists and separate counts.
 
-        ``view=summary`` returns unique source/target counts, unique weights/PSP,
-        and fan-in/fan-out instead of every edge. ``view=edges`` can page with
-        ``limit`` / ``offset``.
+        ``view=summary`` returns unique source/target counts, unique weights/PSP
+        (each list capped at ``SYNAPSE_SUMMARY_MAX_UNIQUE_VALUES`` values, with exact counts),
+        and fan-in/fan-out instead of every edge. ``view=edges`` is paged with
+        ``limit`` / ``offset``; without ``limit`` a page is ``SYNAPSE_EDGES_DEFAULT_PAGE`` edges
+        (``direction=both``: half of that per side). Derivation: a raw edge row measured about
+        275 B (198 synapses = 54.4 KB), and edges get 80% of the 20 KB reply budget, so
+        floor(0.8 * 20000 / 275) = 58. The reply carries ``synapse_count`` (total after
+        filters), ``returned``, ``offset``, ``limit``, ``truncated`` and ``next_offset``
+        (None on the last page). ``all_edges=True`` returns every edge (no page; for internal
+        counting, not for replies shown to a user).
+
+        ``source_neuron_id`` keeps only edges from that neuron. ``destination_area`` (outgoing
+        only) keeps only edges whose target neuron belongs to that area, read from the
+        destination's own incoming-synapse endpoint (edges carry no target area id). Filters run
+        before the summary or the paging, and the reply echoes them under ``filters``.
         """
         area = str(cortical_area_id).strip()
         if not area:
@@ -7049,7 +7567,48 @@ class FeagiClient:
             return {"error": "limit must be a positive integer"}
         if not isinstance(offset, int) or offset < 0:
             return {"error": "offset must be a non-negative integer"}
+        if all_edges and limit is not None:
+            return {"error": "all_edges and limit cannot be combined"}
+        if source_neuron_id is not None and (
+            isinstance(source_neuron_id, bool)
+            or not isinstance(source_neuron_id, int)
+            or source_neuron_id < 0
+        ):
+            return {"error": "source_neuron_id must be a non-negative integer"}
+        dest = destination_area.strip() if isinstance(destination_area, str) else None
+        if destination_area is not None and not dest:
+            return {"error": "destination_area must be a non-empty string"}
+        if dest is not None and dir_n != "outgoing":
+            return {
+                "error": "destination_area applies to direction='outgoing' only "
+                "(incoming edges all end in this area)"
+            }
+        page_limit = limit
+        if limit is None and view_n == "edges" and not all_edges:
+            page_limit = (
+                SYNAPSE_EDGES_DEFAULT_PAGE // 2 if dir_n == "both" else SYNAPSE_EDGES_DEFAULT_PAGE
+            )
         try:
+            target_ids: set[int] | None = None
+            if dest is not None:
+                dest_in = await self._client.get(
+                    f"{self.base_url}/v1/connectome/{_path_id(dest)}/synapses/incoming"
+                )
+                if dest_in.status_code != 200 or not isinstance(dest_in.json(), list):
+                    return {
+                        "error": f"destination_area {dest}: HTTP {dest_in.status_code}",
+                        "message": dest_in.text,
+                    }
+                target_ids = {
+                    int(e["target_neuron_id"])
+                    for e in dest_in.json()
+                    if isinstance(e, dict) and isinstance(e.get("target_neuron_id"), int)
+                }
+            filters: dict[str, Any] = {}
+            if source_neuron_id is not None:
+                filters["source_neuron_id"] = source_neuron_id
+            if dest is not None:
+                filters["destination_area"] = dest
             if dir_n == "both":
                 r_out = await self._client.get(
                     f"{self.base_url}/v1/connectome/{_path_id(area)}/synapses"
@@ -7066,19 +7625,23 @@ class FeagiClient:
                     }
                 out: list[Any] = list(r_out.json()) if r_out.status_code == 200 else []
                 ins: list[Any] = list(r_in.json()) if r_in.status_code == 200 else []
+                out = filter_synapse_edges(out, source_neuron_id=source_neuron_id)
+                ins = filter_synapse_edges(ins, source_neuron_id=source_neuron_id)
                 result: dict[str, Any] = {
                     "cortical_area_id": area,
                     "direction": "both",
                     "outgoing_synapse_count": len(out),
                     "incoming_synapse_count": len(ins),
                     "outgoing": _shape_synapse_view(
-                        out, view_n, limit, offset, raw_list_when_unpaged=True
+                        out, view_n, page_limit, offset, raw_list_when_unpaged=True
                     ),
                     "incoming": _shape_synapse_view(
-                        ins, view_n, limit, offset, raw_list_when_unpaged=True
+                        ins, view_n, page_limit, offset, raw_list_when_unpaged=True
                     ),
                     "view": view_n,
                 }
+                if filters:
+                    result["filters"] = filters
                 if r_out.status_code != 200:
                     result["outgoing_error"] = {
                         "http": r_out.status_code,
@@ -7100,19 +7663,19 @@ class FeagiClient:
             if response.status_code == 200:
                 payload = response.json()
                 if isinstance(payload, list):
-                    shaped = _shape_synapse_view(payload, view_n, limit, offset)
-                    if view_n == "summary":
-                        return {
-                            "cortical_area_id": area,
-                            "direction": dir_n,
-                            "view": "summary",
-                            **shaped,
-                        }
+                    matched = filter_synapse_edges(
+                        payload, source_neuron_id=source_neuron_id, target_neuron_ids=target_ids
+                    )
+                    shaped = _shape_synapse_view(matched, view_n, page_limit, offset)
+                    extra: dict[str, Any] = {}
+                    if filters:
+                        extra = {"filters": filters, "unfiltered_synapse_count": len(payload)}
                     return {
                         "cortical_area_id": area,
                         "direction": dir_n,
-                        "view": "edges",
+                        "view": view_n,
                         **shaped,
+                        **extra,
                     }
                 return _as_json_dict(payload)
             return {
@@ -7532,6 +8095,9 @@ class FeagiClient:
         "neuron_post_synaptic_potential_max",
         "neuron_excitability",
         "neuron_leak_coefficient",
+        # Constant leak c (charge per burst); the homeostat's leak current h is separate and
+        # read per neuron with the neuron-state field homeostatic_leak_current.
+        "neuron_constant_leak",
         "neuron_refractory_period",
         "neuron_snooze_period",
         "neuron_consecutive_fire_count",

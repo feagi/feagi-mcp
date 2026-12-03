@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
-from feagi_mcp.feagi_client import STIMULATION_HOLD_MAX_MS, FeagiClient
+from feagi_mcp.feagi_client import (
+    STIMULATION_HOLD_MAX_MS,
+    STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES,
+    FeagiClient,
+)
 
 AREA_A = "area_a"
 AREA_B = "area_b"
@@ -108,7 +114,9 @@ async def test_each_burst_recorded_once_and_filtered_to_record_areas() -> None:
         102: _sample(102, {AREA_A: [[0, 0, 0], [1, 0, 0]]}),
     }
     http = FakeHttp(samples)
-    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A, AREA_MEM], tail_bursts=1)
+    out = await _client(http).run_stimulus_protocol(
+        STEPS, [AREA_A, AREA_MEM], tail_bursts=1, compact=False
+    )
     rows = out["bursts"]
     assert [r["burst"] for r in rows] == [101, 102]
     assert set(rows[0]["areas"]) == {AREA_A, AREA_MEM}  # AREA_B not recorded
@@ -129,7 +137,7 @@ async def test_duplicate_sample_timestep_counts_once() -> None:
         return await FakeHttp.get(http, url)
 
     http.get = stuck_get  # type: ignore[method-assign]
-    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A])
+    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A], compact=False)
     assert len(out["bursts"]) == 1
     assert out["areas"][AREA_A]["voxel_counts"] == {"0,0,0": 1}
 
@@ -141,7 +149,7 @@ async def test_steps_tagged_with_label_and_posted_bursts() -> None:
         104: _sample(104, {AREA_A: [[3, 0, 0]]}),  # tail read, posted 103 (step 2)
     }
     http = FakeHttp(samples)
-    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A], tail_bursts=1)
+    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A], tail_bursts=1, compact=False)
     assert [(r["burst"], r["step"]) for r in out["bursts"]] == [
         (101, 0),
         (103, 1),
@@ -171,7 +179,7 @@ async def test_missed_bursts_listed() -> None:
         return await FakeHttp.get(http, url)
 
     http.get = get  # type: ignore[method-assign]
-    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A], tail_bursts=1)
+    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A], tail_bursts=1, compact=False)
     assert out["bursts_missed"] == [102, 103]
     assert [r["burst"] for r in out["bursts"]] == [101, 104]
 
@@ -298,3 +306,46 @@ async def test_compact_gives_per_step_area_counts_without_voxels() -> None:
     assert "voxel_counts" not in out["areas"][AREA_A]
     assert out["areas"][AREA_A]["firing_bursts"] == 2
     assert out["steps"][0]["fires"] == {AREA_A: {"firing_bursts": 2, "neuron_fires": 3}}
+
+
+async def test_representative_fixture_reply_stays_under_budget() -> None:
+    """8 steps x 20 bursts x 5 areas x 12 voxels stays under the 20 KB reply budget."""
+    step_count, burst_count, area_count, voxel_count = 8, 20, 5, 12
+    areas = [f"area_{i}" for i in range(area_count)]
+    voxels = [[i % 4, i % 3, i] for i in range(voxel_count)]
+    fired = dict.fromkeys(areas, voxels)
+    samples = {ts: _sample(ts, fired) for ts in range(100, 100 + step_count * burst_count + 2)}
+    steps = [
+        {
+            "bursts": burst_count,
+            "label": f"step-{i}",
+            "stimuli": [{"area_id": areas[0], "coordinates": [voxels[0]]}],
+        }
+        for i in range(step_count)
+    ]
+    http = FakeHttp(samples, interval=0.01)
+    out = await _client(http).run_stimulus_protocol(steps, areas)
+    try:
+        encoded = json.dumps(out).encode("utf-8")
+        assert len(encoded) < STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES
+        assert len(encoded) < 20_000
+        assert "bursts" not in out
+        assert "detail_path" not in out
+        assert "voxel_counts" not in next(iter(out["areas"].values()))
+        assert out["steps"][0]["fires"][areas[0]]["neuron_fires"] > 0
+    finally:
+        spilled = out.get("detail_path")
+        if isinstance(spilled, str):
+            Path(spilled).unlink(missing_ok=True)
+
+    detail = await _client(FakeHttp(samples, interval=0.01)).run_stimulus_protocol(
+        steps, areas, compact=False
+    )
+    path = Path(str(detail["detail_path"]))
+    try:
+        assert len(json.dumps(detail).encode("utf-8")) < STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert len(saved["bursts"]) == step_count * burst_count
+        assert len(saved["bursts"][0]["areas"][areas[0]]) == voxel_count
+    finally:
+        path.unlink(missing_ok=True)

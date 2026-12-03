@@ -11,12 +11,12 @@ Part 1 of 2: workflow, naming and the `build_circuit_from_spec` spec (templates,
 ## Build from a spec
 
 `build_circuit_from_spec(spec_json, dry_run=True)` creates a region, its areas, morphologies and
-mappings from one JSON document instead of dozens of calls. Always dry-run first: it returns
-`valid`, `errors`, `warnings`, the `sizing` numbers every template computed, the `external` areas
-it will look up by name, and the full `calls` list. Then `snapshot_genome()` and run it with
-`dry_run=false`. Area `properties` are checked against FEAGI's parameter schema in the dry run (unknown keys and
-out-of-range values are errors; a percent such as `neuron_excitability: 100`, the form inspect
-returns for some existing areas, is sent as the fraction 1.0 with a warning). The run aborts
+mappings from one JSON document instead of dozens of calls. The default reply
+is `errors` and `warnings` in full, `counts` (areas, mappings, modulators, calls by kind),
+`placement_problems`, `sizing` and `external`. `include_calls=true` adds the calls. Then
+`snapshot_genome()` and run with `dry_run=false`. Area `properties` are checked against FEAGI's parameter schema in the dry run (unknown keys and
+out-of-range values are errors; a percent above a fraction max, up to 100, is sent as a fraction).
+The run aborts
 before any create when an area name already exists. At the first failure it rolls back what the
 call created (its areas, then its region; `rolled_back` lists them and anything it could not
 remove; created morphologies stay) and otherwise ends with a `verification` read:
@@ -64,6 +64,7 @@ Ports: `ports` (`{inputs, outputs}`, area names) declares the interface, written
 `designated_inputs` / `designated_outputs`. Template defaults: `port`
 in (out if the block maps out of it), `onset_pulse` Onset out, `ring_cpg` ring and readouts out,
 `drive` in; `phase_window_gate` out; a direction in `ports` replaces them. None: warning.
+`regions` plus `links` builds several regions in one call; a cross link uses this 409 rule.
 Port encoding (`port_encoding`): [concepts.md](concepts.md#port-encoding).
 Direction rule (FEAGI answers 409; the dry run names the mapping): an output cannot have
 an incoming mapping from outside the block, an input cannot have an outgoing one. A both-way port (in both lists) may have both.
@@ -86,7 +87,7 @@ need `temporal_depth` >= 2) and `modulators` (area ids, e.g. `memory.formation`)
 written, then read back; needs a plastic rule; a genome reload clears it). Illegal combinations
 fail the dry run; live source/destination areas are checked for the `m` prefix first.
 
-Limits: the builder makes CUSTOM and MEMORY areas in one region, sets neuron parameters through
+Limits: the builder makes CUSTOM and MEMORY areas in each region, sets neuron parameters through
 the create path, and does not make IPU/OPU areas (those stay external names). An existing
 morphology is reported `morphologies_reused`, not compared.
 

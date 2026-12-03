@@ -139,10 +139,12 @@ locally with `interpret_cortical_id()`. Details: [references/concepts.md](refere
     session writes goals, hypotheses and verdicts. Never amend another author's entry except
     to set a hypothesis status.
 14. **Build circuits with `build_circuit_from_spec()` first.** One JSON spec makes a region,
+    or several (`regions` plus `links` for the mappings between them),
     its areas, morphologies and mappings from sized templates (`port`, `onset_pulse`,
     `ring_cpg`, `servo_channel_two_rest`, `phase_window_gate`), removes mappings (`delete`),
     edits areas of an existing region (`edit_areas`) and checks the threshold arithmetic.
-    Run `dry_run=true`, read `errors`, `sizing` and `calls`, then apply with `dry_run=false`;
+    Run `dry_run=true`, read `errors`, `warnings`, `counts` and `placement_problems`
+    (`include_calls=true` adds the call list), then apply with `dry_run=false`;
     fall back to single calls only for what the spec cannot say. Check the result with
     `record_spikes()` and `analyze_run(csv_path, ...)` (ring period, port-in-window share,
     spikes per phase window, duty and off-episodes) instead of reading rows by eye. Rule
@@ -178,7 +180,7 @@ independent calls together in one turn, and never poll physics or logs in a loop
 | `get_log_tail()` unfiltered | `get_log_tail(message_contains=...)` or `get_last_failed_mutation()` |
 
 `monitor_activity()`, `get_sensor_snapshot_last()`, `get_voxel_neurons()`, and
-`list_area_synapses()` already default to summaries. Ask for raw rows only when needed.
+`list_area_synapses()` already default to summaries. Ask for raw rows only when needed; raw edge rows come in pages (follow `next_offset`).
 
 ## What do you want to do?
 
@@ -189,7 +191,7 @@ independent calls together in one turn, and never poll physics or logs in a loop
 | Make a biped (any body) stand and stay up; test or fix standing | `search_brain_hub_genomes`, `measure_balance()`, `check_live_state_drift` | [standing blocks and innate first](references/genome-design.md#standing-blocks-and-innate-first); order of work and test method ship with Neurorobotics Studio (`behavior-playbooks` skill) |
 | Train a behavior with the Trainer (support, reward, results) | `get_trainer_experiment`, `configure_trainer_run`, `get_trainer_balance_results` | [behavior-design.md](references/behavior-design.md); the training method ships with Neurorobotics Studio (`behavior-playbooks` skill) |
 | Describe the genome, list circuits or areas | `get_genome_info()`, `get_brain_regions()`, `list_cortical_areas()` | [concepts.md](references/concepts.md) |
-| Explain one circuit's inputs, outputs, and edges | `get_region_circuit()` (`compact=True`: names, dimensions, rules, synapse counts only) | [concepts.md](references/concepts.md) |
+| Explain one circuit's inputs, outputs, and edges | `get_region_circuit()` (`compact=True`: names, dimensions, paged edge summaries with synapse counts; rules via `include_rules=True` or `area=`) | [concepts.md](references/concepts.md) |
 | Build a new circuit (gate, CPG, reflex, controller) | `create_brain_region()`, `suggest_cortical_anchor_positions()`, `create_cortical_area()` | [building-circuits.md](references/building-circuits.md), [placement, areas, examples](references/building-circuits-placement.md) |
 | Build a whole circuit from one spec (port, onset pulse, ring CPG, servo rest voxels) | `build_circuit_from_spec(spec_json, dry_run=True)` | [building-circuits.md](references/building-circuits.md#build-from-a-spec) |
 | Connect area A to area B | `recommend_connectivity_rules()`, `apply_connectivity_rule()` | [connectivity.md](references/connectivity.md) |
@@ -199,7 +201,7 @@ independent calls together in one turn, and never poll physics or logs in a loop
 | Homeostasis: hold an area's firing rate (`rate_modulated_leak`) | `update_cortical_area()`, `get_area_parameters()` | [memory-plasticity-homeostatic.md](references/memory-plasticity-homeostatic.md) |
 | Modulators: excitability, gain, gating, learning phases, `memory.formation` (stop new memories forming) | `list_modulator_types()`, `create_modulator()`, `modulator_usage()` | [modulators.md](references/modulators.md), [memory.formation](references/memory-and-plasticity.md) |
 | Test or debug signal flow, a silent output, a dead FEAGI | `probe_area_response()`, `trace_signal_path()`, `diagnose_feagi_runtime()` | [debugging.md](references/debugging.md), [drift, learning, runtime failure](references/debugging-runtime.md) |
-| Every burst of an area's firing, or a stimulus held on every burst | `record_spikes()`, `hold_stimulus()` | [debugging.md](references/debugging.md#record-every-burst-and-hold-a-stimulus) |
+| Every burst of an area's firing, or a stimulus held on every burst for a set time | `record_spikes()`, `hold_stimulus()` | [debugging.md](references/debugging.md#record-every-burst-and-hold-a-stimulus) |
 | Change the burst frequency | `set_burst_engine_frequency(frequency_hz)` once. The return confirms it | [embodiment-burst-measuring.md](references/embodiment-burst-measuring.md#choosing-the-burst-rate) |
 | How a sensor or motor value maps to voxels (linear, fractional, signed, absolute, incremental servo, IMU, vision, audio, text) | `convert_io_value()`, `get_cortical_template()`, `get_agent_device_registrations()` | [io-encodings.md](references/io-encodings.md) |
 | Robots, joints, MuJoCo scenes, simulator assets | `get_registered_agents()`, `get_agent_joint_map()`, `get_mujoco_scene_config()` | [embodiment.md](references/embodiment.md) |
@@ -289,15 +291,16 @@ skill).
    to place the new areas near it. Without a parent it falls back to a default far from the
    rest of the brain.
 3. Build with `build_circuit_from_spec(spec_json)` first: `dry_run=true` (read `errors`,
-   `sizing`, `calls`), then `dry_run=false`. Templates: `port` (leaky integrator with
+   `warnings`, `counts` and `placement_problems`; `include_calls=true` for the call list), then
+   `dry_run=false`. Templates: `port` (leaky integrator with
    self-hold), `onset_pulse` (one-burst pulse), `ring_cpg` (stepping ring), `servo_channel_two_rest`
    (stance rest voxels and offsets), `phase_window_gate` (pass a pulse only inside a phase
    window); `delete` and `edit_areas` change what already exists. Only what the spec cannot say
    uses `create_cortical_area()` per area, with `brain_region_id`, role-based names, and the
    smallest dimensions that do the job (often `[1, 1, 1]` for logic).
 4. Wire each remaining edge (next workflow), then verify with `probe_area_response()`. Drive
-   inputs with `hold_stimulus(..., background=True)` (cancel it with
-   `get_stimulus_hold(hold_id, cancel=true)`) or `schedule_stimulus` for burst-exact pulses.
+   inputs with `hold_stimulus(area, voxels, duration_s)` (returns at once; cancel it with
+   `cancel_stimulus(schedule_id=hold_id)`) or `schedule_stimulus` for burst-exact pulses.
 5. Summarize what was created, and offer `save_genome_to_filesystem()`.
 6. Sharing nudge (rare). When a check just passed, follow [Propose publishing what just worked](references/hub-block-datasheet.md).
 

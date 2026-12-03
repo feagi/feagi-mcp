@@ -107,3 +107,28 @@ async def test_update_cortical_area_passes_memory_cap_and_eviction_through(clien
     sent = client._client.put.await_args.kwargs["json"]
     assert sent["memory_neuron_cap"] == 0
     assert sent["ltm_eviction"] == "lru"
+
+
+@pytest.mark.asyncio
+async def test_neuron_burst_engine_active_is_sent_as_the_api_field(client):
+    """The returned name must not be a success that leaves the area unchanged."""
+    response = AsyncMock()
+    response.status_code = 200
+    response.json = lambda: {"success": True}
+    client._client.put = AsyncMock(return_value=response)
+
+    result = await client.update_cortical_area("cArea", {"neuron_burst_engine_active": False})
+
+    assert "error" not in result
+    sent = client._client.put.await_args.kwargs["json"]
+    assert sent["burst_engine_active"] is False
+    assert "neuron_burst_engine_active" not in sent
+
+
+@pytest.mark.asyncio
+async def test_neuron_burst_engine_active_rejects_a_non_boolean(client):
+    result = await client.update_cortical_area("cArea", {"neuron_burst_engine_active": 0})
+
+    assert result["error"] == "invalid_burst_engine_active"
+    assert "burst_engine_active" in result["message"]
+    client._client.put.assert_not_called()

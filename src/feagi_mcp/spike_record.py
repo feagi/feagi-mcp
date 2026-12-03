@@ -16,8 +16,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import csv
+import json
 import logging
+import math
+import statistics
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Protocol
@@ -36,9 +41,20 @@ RE_READ_FRACTION = 0.8
 MAX_GAPS_LISTED = 50
 MAX_RUNS_LISTED = 20
 TOP_VOXELS = 8
+TOP_PATTERNS = 8
+# Assistant reply budget (workspace rule "Watch feagi-mcp token cost"), same 20 KB cap as
+# run_stimulus_protocol. A saved get_spike_recording reply is indent-2 JSON; that form of a
+# 10,000-burst, 7-area recording with max_runs=500 was 285.5 KB. The check uses the larger
+# of that form and the default encoding, including the get_spike_recording wrapper.
+SPIKE_REPLY_BUDGET_BYTES = 20_000
 DEFAULT_TTL_S = 300.0
 # Fire kinds as FEAGI reports them (``fire_kind_names`` in the fire_history payload overrides).
-DEFAULT_FIRE_KIND_NAMES = {0: "stdp_eligible", 1: "episodic_memory"}
+DEFAULT_FIRE_KIND_NAMES = {
+    0: "stdp_eligible",
+    1: "episodic_memory",
+    2: "chain_recall",
+    3: "associative_recall",
+}
 
 
 class LedgerClient(Protocol):
@@ -63,6 +79,8 @@ class LedgerCollector:
         self.start_burst: int | None = None
         self.last_read_burst: int | None = None
         self.names: dict[str, str] = {}
+        # Ring-buffer size (bursts kept) the server reports per area; used to explain a refusal.
+        self.ledger_windows: dict[str, int] = {}
         # frames[area_id][burst] = (voxels, memory_neuron_ids, voxel_fire_kinds, memory_fire_kinds);
         # the kind lists are empty when the server does not report fire kinds.
         self.frames: dict[str, dict[int, tuple[Any, ...]]] = {a: {} for a in self.area_ids}
@@ -118,6 +136,9 @@ class LedgerCollector:
                 continue
             if isinstance(entry.get("name"), str):
                 self.names[area_id] = entry["name"]
+            window = entry.get("window")
+            if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+                self.ledger_windows[area_id] = window
             for frame in entry.get("frames") or []:
                 if not isinstance(frame, dict) or not isinstance(frame.get("burst"), int):
                     continue
@@ -227,16 +248,67 @@ def runs_of(bursts: list[int]) -> list[list[int]]:
 MAX_MODAL_VOXELS_LISTED = 32
 
 
+def run_length_stats(runs: list[list[int]]) -> dict[str, Any]:
+    """Lengths of ``[start, end]`` runs: count, min, median, p90, and max.
+
+    ``median`` is ``statistics.median`` (the mean of the two central lengths when the
+    count is even). ``p90`` is the nearest-rank percentile: the sorted length at
+    ``ceil(0.9 * count) - 1``. Stats cover every run. ``max_runs`` does not apply here.
+    An empty list leaves the four values null and count 0.
+    """
+    if not runs:
+        return {"count": 0, "min": None, "median": None, "p90": None, "max": None}
+    lengths = sorted((end - start + 1) for start, end in runs)
+    n = len(lengths)
+    p90_at = min(n - 1, max(0, math.ceil(0.9 * n) - 1))
+    return {
+        "count": n,
+        "min": lengths[0],
+        "median": statistics.median(lengths),
+        "p90": lengths[p90_at],
+        "max": lengths[-1],
+    }
+
+
+def _pattern_record(
+    pattern: frozenset[tuple[int, int, int]], bursts: list[int], fired: int, observed: int
+) -> dict[str, Any]:
+    """One firing pattern: voxels, burst count, and shares of fired and observed bursts."""
+    return {
+        "voxel_count": len(pattern),
+        "voxels": [list(v) for v in sorted(pattern)],
+        "count": len(bursts),
+        "share_of_fired": round(len(bursts) / fired, 4) if fired else None,
+        "share_of_observed": round(len(bursts) / observed, 4) if observed else None,
+        "first_burst": bursts[0],
+        "last_burst": bursts[-1],
+    }
+
+
+def _top_pattern(record: dict[str, Any]) -> dict[str, Any]:
+    """Pattern totals for the inline reply: count and voxel count, not the voxel list."""
+    return {
+        "count": record["count"],
+        "voxel_count": record["voxel_count"],
+        "share_of_fired": record["share_of_fired"],
+        "share_of_observed": record["share_of_observed"],
+    }
+
+
 def modal_pattern_summary(
     frames: dict[int, tuple[Any, ...]], observed: list[int], max_runs: int = MAX_RUNS_LISTED
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Modal firing pattern of one area over its ``observed`` bursts.
 
     A pattern is the set of voxels that fired in one burst (memory neurons have no voxel and
     are left out); a burst with no voxel is an empty burst, not a pattern. ``modal`` is the
     most common pattern (ties go to the earliest first burst) with its burst count and share
-    of the non-empty bursts and of all observed bursts. Empty bursts are listed as runs of
-    consecutive observed bursts (``empty_runs``, capped by ``max_runs``).
+    of the non-empty bursts and of all observed bursts. ``top_patterns`` is the ``TOP_PATTERNS``
+    patterns by that count, with counts only. Empty bursts are runs of consecutive observed
+    bursts (``empty_runs`` inlined up to ``max_runs``; ``empty_run_lengths`` covers every run).
+
+    Returns ``(inline, detail)``. ``detail`` holds every empty run and every pattern, including
+    voxel lists, for the detail file. ``max_runs`` bounds only the inlined ``empty_runs`` list.
     """
     counts: dict[frozenset[tuple[int, int, int]], list[int]] = {}
     empty: list[int] = []
@@ -248,29 +320,35 @@ def modal_pattern_summary(
             empty.append(b)
     fired = sum(len(v) for v in counts.values())
     runs = runs_of(empty)
+    observed_n = len(observed)
+    ranked = sorted(counts.items(), key=lambda kv: (-len(kv[1]), kv[1][0]))
+    records = [_pattern_record(pattern, bursts, fired, observed_n) for pattern, bursts in ranked]
     out: dict[str, Any] = {
         "distinct_patterns": len(counts),
+        "top_patterns": [_top_pattern(record) for record in records[:TOP_PATTERNS]],
         "empty_bursts": len(empty),
         "empty_run_count": len(runs),
+        "empty_run_lengths": run_length_stats(runs),
         "longest_empty_run": max((r[1] - r[0] + 1 for r in runs), default=0),
         "empty_runs": runs[:max_runs],
         "empty_runs_truncated": len(runs) > max_runs,
         "modal": None,
     }
-    if counts:
-        pattern, bursts = max(counts.items(), key=lambda kv: (len(kv[1]), -kv[1][0]))
-        voxels = sorted(pattern)
+    if records:
+        winner = records[0]
+        voxels = winner["voxels"]
         out["modal"] = {
-            "voxel_count": len(voxels),
-            "voxels": [list(v) for v in voxels[:MAX_MODAL_VOXELS_LISTED]],
+            "voxel_count": winner["voxel_count"],
+            "voxels": voxels[:MAX_MODAL_VOXELS_LISTED],
             "voxels_truncated": len(voxels) > MAX_MODAL_VOXELS_LISTED,
-            "bursts": len(bursts),
-            "share_of_fired": round(len(bursts) / fired, 4),
-            "share_of_observed": round(len(bursts) / len(observed), 4),
-            "first_burst": bursts[0],
-            "last_burst": bursts[-1],
+            "bursts": winner["count"],
+            "share_of_fired": winner["share_of_fired"],
+            "share_of_observed": winner["share_of_observed"],
+            "first_burst": winner["first_burst"],
+            "last_burst": winner["last_burst"],
         }
-    return out
+    detail = {"empty_runs": runs, "patterns": records}
+    return out, detail
 
 
 def summarize_frames(
@@ -283,10 +361,13 @@ def summarize_frames(
     """Per-area summary of the frames in bursts ``first..last`` (inclusive).
 
     With ``modal`` each area also carries ``modal_pattern`` (see :func:`modal_pattern_summary`).
+    ``run_lengths`` covers every fire run. ``runs`` is capped by ``max_runs``; the uncapped
+    runs, empty runs, and patterns are on ``_detail`` for :func:`bound_spike_reply`.
     """
     window = range(first, last + 1)
     seen_any: set[int] = set()
     areas: dict[str, Any] = {}
+    detail_areas: dict[str, Any] = {}
     for area_id in collector.area_ids:
         frames = collector.frames[area_id]
         observed = [b for b in window if b in frames]
@@ -311,6 +392,14 @@ def summarize_frames(
         top = sorted(voxel_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP_VOXELS]
         top_memory = sorted(memory_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP_VOXELS]
         runs = runs_of(fired)
+        top_voxels = [
+            {
+                "voxel": list(k),
+                "count": c,
+                "fraction": round(c / n_obs, 4) if n_obs else None,
+            }
+            for k, c in top
+        ]
         areas[area_id] = {
             "name": collector.names.get(area_id, ""),
             "bursts_observed": n_obs,
@@ -335,25 +424,25 @@ def summarize_frames(
             "first_fire_burst": fired[0] if fired else None,
             "last_fire_burst": fired[-1] if fired else None,
             "run_count": len(runs),
+            "run_lengths": run_length_stats(runs),
+            # max_runs bounds this inline list only. The full list stays on _detail.
             "runs": runs[:max_runs],
             "runs_truncated": len(runs) > max_runs,
-            "top_voxels": [
-                {
-                    "voxel": list(k),
-                    "count": c,
-                    "fraction": round(c / n_obs, 4) if n_obs else None,
-                }
-                for k, c in top
-            ],
+            "top_voxels": top_voxels,
         }
+        detail_area: dict[str, Any] = {"runs": runs, "top_voxels": top_voxels}
         if modal:
-            areas[area_id]["modal_pattern"] = modal_pattern_summary(frames, observed, max_runs)
+            public_modal, modal_detail = modal_pattern_summary(frames, observed, max_runs)
+            areas[area_id]["modal_pattern"] = public_modal
+            detail_area.update(modal_detail)
+        detail_areas[area_id] = detail_area
     gaps = [b for b in window if b not in seen_any]
     return {
         "areas": areas,
         "bursts_observed": len(seen_any),
         "gap_count": len(gaps),
         "gaps": gaps[:MAX_GAPS_LISTED],
+        "_detail": {"areas": detail_areas, "gaps": gaps},
     }
 
 
@@ -398,8 +487,16 @@ def write_spikes_csv(collector: LedgerCollector, first: int, last: int, path: st
     return rows
 
 
-def validate_record_args(area_ids: list[str], bursts: Any, max_runs: Any) -> str | None:
+def validate_record_args(
+    area_ids: list[str], bursts: Any, max_runs: Any, start_at_burst: Any = None
+) -> str | None:
     """Error message for bad ``record_spikes`` arguments, or None."""
+    if start_at_burst is not None and (
+        not isinstance(start_at_burst, int)
+        or isinstance(start_at_burst, bool)
+        or start_at_burst < 0
+    ):
+        return "start_at_burst must be an int >= 0 (an absolute burst number)"
     if not isinstance(max_runs, int) or isinstance(max_runs, bool) or max_runs < 0:
         return "max_runs must be an int >= 0"
     if not area_ids:
@@ -411,6 +508,113 @@ def validate_record_args(area_ids: list[str], bursts: Any, max_runs: Any) -> str
     return None
 
 
+def spike_reply_bytes(result: dict[str, Any]) -> int:
+    """UTF-8 size of ``result`` as ``get_spike_recording`` returns it.
+
+    The larger of default JSON and indent-2 JSON. Indent-2 is the saved tool-reply
+    form (a 10,000-burst recording was 285.5 KB that way). The wrapper is the
+    recording id, state, area list, and ``bursts_requested`` around ``result``.
+    """
+    areas = result.get("areas")
+    wrapped = {
+        "recording_id": "0" * 12,
+        "state": "done",
+        "areas": list(areas) if isinstance(areas, dict) else [],
+        "bursts_requested": result.get("bursts_requested"),
+        "result": result,
+    }
+    default = len(json.dumps(wrapped).encode("utf-8"))
+    pretty = len(json.dumps(wrapped, indent=2).encode("utf-8"))
+    return max(default, pretty)
+
+
+def _write_spike_detail(detail: dict[str, Any]) -> str:
+    """Write full runs and patterns to a new JSON file and return its path.
+
+    Same convention as the stimulus replies: a temp JSON file, path returned on
+    ``detail_path``, and the lists left out of the assistant reply.
+    """
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        prefix="feagi-spike-record-",
+        suffix=".json",
+        delete=False,
+    ) as handle:
+        json.dump(detail, handle)
+        return handle.name
+
+
+def _drop_run_lists(reply: dict[str, Any]) -> bool:
+    """Clear inlined fire-run and empty-run lists. True when one was non-empty."""
+    removed = False
+    areas = reply.get("areas")
+    if not isinstance(areas, dict):
+        return False
+    for area in areas.values():
+        if not isinstance(area, dict):
+            continue
+        runs = area.get("runs")
+        if isinstance(runs, list) and runs:
+            area["runs"] = []
+            area["runs_truncated"] = True
+            removed = True
+        modal = area.get("modal_pattern")
+        if not isinstance(modal, dict):
+            continue
+        empty = modal.get("empty_runs")
+        if isinstance(empty, list) and empty:
+            modal["empty_runs"] = []
+            modal["empty_runs_truncated"] = True
+            removed = True
+    return removed
+
+
+def _drop_heavy_inline(reply: dict[str, Any]) -> None:
+    """Drop capped voxel and gap lists after the run lists are already gone."""
+    areas = reply.get("areas")
+    if isinstance(areas, dict):
+        for area in areas.values():
+            if not isinstance(area, dict):
+                continue
+            area.pop("top_voxels", None)
+            area.pop("top_memory_neurons", None)
+            modal = area.get("modal_pattern")
+            if not isinstance(modal, dict):
+                continue
+            winner = modal.get("modal")
+            if isinstance(winner, dict):
+                winner.pop("voxels", None)
+    if isinstance(reply.get("gaps"), list) and reply["gaps"]:
+        reply.pop("gaps", None)
+
+
+def bound_spike_reply(result: dict[str, Any]) -> dict[str, Any]:
+    """Keep a spike summary under the assistant budget.
+
+    ``max_runs`` already capped the inlined ``runs`` and ``empty_runs`` lists (see
+    :func:`summarize_frames`). That cap is not the storage cap: ``_detail`` still holds
+    every run and every pattern. When the ``get_spike_recording`` form would pass
+    :data:`SPIKE_REPLY_BUDGET_BYTES`, those lists are cleared, ``truncated`` is set, and
+    ``detail_path`` names the file with the full lists. Run-length stats stay in the reply
+    and still cover every run. A summary with no ``areas`` dict is returned unchanged
+    apart from dropping ``_detail``.
+    """
+    detail = result.get("_detail") if isinstance(result.get("_detail"), dict) else None
+    reply = copy.deepcopy({key: value for key, value in result.items() if key != "_detail"})
+    if not isinstance(reply.get("areas"), dict) or spike_reply_bytes(reply) <= (
+        SPIKE_REPLY_BUDGET_BYTES
+    ):
+        return reply
+    _drop_run_lists(reply)
+    if spike_reply_bytes(reply) > SPIKE_REPLY_BUDGET_BYTES:
+        _drop_heavy_inline(reply)
+    reply["truncated"] = True
+    if detail is not None:
+        reply["detail_path"] = _write_spike_detail(detail)
+    return reply
+
+
 def budget_error(bursts: int, interval_s: float, budget_s: float) -> str:
     """Why a foreground recording of ``bursts`` is refused at ``interval_s`` per burst."""
     return (
@@ -418,6 +622,53 @@ def budget_error(bursts: int, interval_s: float, budget_s: float) -> str:
         f"longer than one tool call may wait (~{budget_s:g} s); pass background=True and read "
         "the result with get_spike_recording"
     )
+
+
+MAX_START_BEHIND = READ_WINDOW - WINDOW_SLACK
+
+
+def start_behind_error(start_at_burst: int, current: int) -> str | None:
+    """Why a start burst this far behind the current burst cannot be read, or None."""
+    behind = current - start_at_burst
+    if behind <= MAX_START_BEHIND:
+        return None
+    return (
+        f"start_at_burst {start_at_burst} is {behind} bursts before the current burst {current}; "
+        f"a recording reads at most {MAX_START_BEHIND} bursts back from the Fire Ledger"
+    )
+
+
+def start_not_in_ledger_error(
+    collector: LedgerCollector, start_at_burst: int, current: int
+) -> str | None:
+    """Refusal text when an area has no ledger frame for ``start_at_burst``, else None.
+
+    A start in the future needs no history. A start at or before the current burst needs one
+    frame per area for that burst: the ring buffer drops bursts older than its window, and an
+    area subscribed after the burst never recorded it. Both are refused, not read from the
+    nearest burst.
+    """
+    if start_at_burst > current:
+        return None
+    for area_id in collector.area_ids:
+        frames = collector.frames.get(area_id, {})
+        if start_at_burst in frames:
+            continue
+        name = collector.names.get(area_id, area_id)
+        window = collector.ledger_windows.get(area_id)
+        oldest = min(frames) if frames else None
+        if window is not None and start_at_burst <= current - window:
+            reason = (
+                f"older than the Fire Ledger window of area {name} ({window} bursts, so the "
+                f"oldest kept burst is {current - window + 1})"
+            )
+        else:
+            reason = (
+                f"not in the Fire Ledger of area {name}: no frame for that burst (oldest "
+                f"recorded burst {oldest}); the area was subscribed after it"
+            )
+        return f"start_at_burst {start_at_burst} is {reason}; current burst is {current}"
+    return None
 
 
 async def record_spikes_window(
@@ -429,31 +680,60 @@ async def record_spikes_window(
     cancel: asyncio.Event | None = None,
     budget_s: float | None = None,
     modal: bool = False,
+    start_at_burst: int | None = None,
 ) -> dict[str, Any]:
     """Record ``bursts`` bursts of ``area_ids`` and return the compact summary.
+
+    ``start_at_burst`` (absolute burst number, default: the burst after the subscription) is
+    the first burst recorded; the window is ``start_at_burst .. start_at_burst + bursts - 1``.
+    A future start waits for it. A start at or before the current burst is read from the Fire
+    Ledger and refused with an error when that burst is older than the ledger window, more
+    than :data:`MAX_START_BEHIND` bursts back, or was never recorded for an area.
 
     ``cancel`` (optional) ends the wait early; the summary then covers the bursts recorded so
     far and reports ``cancelled``. ``budget_s`` (optional) refuses a window that would take
     longer than that many seconds at the current burst rate. The subscription is always
-    released. ``modal`` adds each area's ``modal_pattern`` summary.
+    released. ``modal`` adds each area's ``modal_pattern`` summary. ``max_runs`` caps inlined
+    run lists only; length stats cover every run. A reply over the assistant budget omits
+    those lists and sets ``detail_path`` (see :func:`bound_spike_reply`).
     """
-    problem = validate_record_args(area_ids, bursts, max_runs)
+    problem = validate_record_args(area_ids, bursts, max_runs, start_at_burst)
     if problem:
         return {"success": False, "error": problem}
     # slack: the last read happens a little after the target burst and must still reach c0 + 1
-    collector = LedgerCollector(client, area_ids, window=min(bursts + WINDOW_SLACK, READ_WINDOW))
+    window = min(bursts + WINDOW_SLACK, READ_WINDOW)
+    if start_at_burst is not None:
+        before = (await client.get_burst_counter()).get("burst_counter")
+        if not isinstance(before, int):
+            return {"success": False, "error": "burst_counter unavailable"}
+        too_far = start_behind_error(start_at_burst, before)
+        if too_far:
+            return {"success": False, "error": too_far}
+        # the first read must reach back to the start burst
+        window = min(max(window, before - start_at_burst + 1 + WINDOW_SLACK), READ_WINDOW)
+    collector = LedgerCollector(client, area_ids, window=window)
     err = await collector.start()
     if err is not None:
         return {"success": False, "error": "fire_history subscription failed", "detail": err}
-    if budget_s is not None and bursts * collector.interval_s > budget_s:
-        await collector.close()
-        return {"success": False, "error": budget_error(bursts, collector.interval_s, budget_s)}
-    c0 = collector.start_burst or 0
+    now = collector.start_burst or 0
+    if start_at_burst is not None:
+        refused = start_not_in_ledger_error(collector, start_at_burst, now)
+        if refused:
+            await collector.close()
+            return {"success": False, "error": refused}
+    c0 = now if start_at_burst is None else start_at_burst - 1
     target = c0 + bursts
+    wait_bursts = bursts if start_at_burst is None else max(target - now, 0)
+    if budget_s is not None and wait_bursts * collector.interval_s > budget_s:
+        await collector.close()
+        return {
+            "success": False,
+            "error": budget_error(wait_bursts, collector.interval_s, budget_s),
+        }
     timed_out = cancelled = False
     try:
         collector.begin_pump()
-        deadline = time.monotonic() + bursts * collector.interval_s * 2 + 5.0
+        deadline = time.monotonic() + wait_bursts * collector.interval_s * 2 + 5.0
         while True:
             counter = (await client.get_burst_counter()).get("burst_counter")
             if not isinstance(counter, int):
@@ -491,4 +771,4 @@ async def record_spikes_window(
     if csv_path:
         write_spikes_csv(collector, first, last, csv_path)
         result["csv_path"] = str(Path(csv_path).expanduser().resolve())
-    return result
+    return bound_spike_reply(result)

@@ -15,7 +15,7 @@ Spec::
                 "psp_uniform"?: bool}],
      "morphologies": [{"name", "type", "parameters"}],
      "mappings": [{"src", "dst", "rules": [...], "replace"?, "modulators"?: [ids],
-                   "frozen"?: bool}],
+                   "frozen"?: bool, "reset_weights"?: bool}],
      "delete": [{"src", "dst"}],
      "edit_areas": [{"name", "properties"}],
      "ports": {"inputs": [area names], "outputs": [area names]}?,
@@ -31,6 +31,10 @@ through ``PUT /v1/cortical_mapping/plasticity_frozen`` (a brain-instance switch,
 genome reload) and read back with the GET route; the
 rules keep their ``plasticity_flag`` and mode, and FEAGI keeps the synapses and weights. The
 mapping must hold a plastic rule, or FEAGI rejects the freeze and the run stops there.
+A mapping with ``reset_weights: true`` (default false, never implied by ``replace``) has its
+rules written and read back, then its learned weights reset to the rules' initial weight through
+the native reset path (before any freeze). The run reports ``weights`` ("reset" or "kept") for
+every mapping that is replaced or flagged.
 
 ``ports`` declares the block's interface: the areas written to the region's
 ``designated_inputs`` / ``designated_outputs`` (``PUT /v1/region/region``), the lists the Trainer
@@ -39,6 +43,12 @@ it (``port``: the area is input and output; ``onset_pulse``: ``<name>_Onset`` ou
 ``ring_cpg``: ring and readouts output, ``drive`` input when it is a spec area;
 ``phase_window_gate``: gate output). A spec that ends with none declared gets the warning
 "block has no declared ports"; nothing is guessed.
+
+A second shape builds several regions in one call. ``regions`` is a list of specs of the form
+above. ``links`` holds mappings whose ends sit in different regions (or one end is an existing
+area). Area names are unique across the regions. A link that enters an output-only port or
+leaves an input-only port fails the dry run with the same 409 rule as a single region. Do not
+combine ``regions`` with a top-level ``region``.
 
 ``port_encoding`` sets the author encoding (kind, signed, frame, positioning) of declared ports
 in the same ``PUT /v1/region/region`` as ``ports``; each key must be a declared port. Use it for
@@ -59,8 +69,10 @@ from typing import Any
 
 from feagi_mcp.connectivity_rules import validate_morphology_parameters
 from feagi_mcp.percentage_coding import UnitCoding
+from feagi_mcp.placement_policy import check_min_separation_to_existing, check_origin_exclusion
 from feagi_mcp.port_encoding import PORT_ENCODING_FIELDS, author_entry, author_entry_error
 from feagi_mcp.stance_mapping import compile_stance_offset_rows, range_fraction
+from feagi_mcp.weight_watch import reset_mapping_native_first
 
 GRID_COLUMNS = 6
 DEFAULT_STEP = 40
@@ -675,9 +687,18 @@ class Plan:
         replace: bool = False,
         modulators: list[str] | None = None,
         frozen: bool = False,
+        reset_weights: bool = False,
     ) -> None:
         entry = self.mappings.setdefault(
-            (src, dst), {"src": src, "dst": dst, "rules": [], "replace": False, "frozen": False}
+            (src, dst),
+            {
+                "src": src,
+                "dst": dst,
+                "rules": [],
+                "replace": False,
+                "frozen": False,
+                "reset_weights": False,
+            },
         )
         for raw in rules:
             if modulators and isinstance(raw, dict) and "modulators" not in raw:
@@ -687,6 +708,9 @@ class Plan:
         # Frozen through feagi-core's plasticity_frozen route after the rules are written;
         # the rules keep their plasticity_flag and mode.
         entry["frozen"] = entry["frozen"] or frozen
+        # Learned weights are reset only when the spec asks for it (never by default): after the
+        # rules are written and read back, the existing native reset path runs for this mapping.
+        entry["reset_weights"] = entry["reset_weights"] or reset_weights
 
 
 # ---------------------------------------------------------------- templates
@@ -1455,6 +1479,13 @@ def calls_for(plan: Plan) -> list[dict[str, Any]]:
                 },
             }
         )
+        if mp["reset_weights"]:
+            calls.append(
+                {
+                    "call": "reset_mapping_weights",
+                    "args": {"src_area": mp["src"], "dst_area": mp["dst"]},
+                }
+            )
         if mp["frozen"]:
             calls.append(
                 {
@@ -1479,15 +1510,41 @@ def calls_for(plan: Plan) -> list[dict[str, Any]]:
 
 
 def coding_areas_of(spec: Any) -> list[str]:
-    """Names of the existing OPU areas whose registered coding the spec's templates need."""
-    templates = spec.get("templates") if isinstance(spec, dict) else None
+    """Names of the existing OPU areas whose registered coding the spec's templates need.
+
+    A ``regions`` spec is walked the same way: each region's templates, plus any top-level
+    templates on the single-region shape.
+    """
+    chunks: list[Any] = []
+    if isinstance(spec, dict):
+        chunks.append(spec)
+        for entry in spec.get("regions") or []:
+            if isinstance(entry, dict):
+                chunks.append(entry)
     names: list[str] = []
-    for t in templates if isinstance(templates, list) else []:
-        if isinstance(t, dict) and t.get("template") == "servo_channel_two_rest":
-            opu = t.get("opu")
-            if isinstance(opu, str) and opu.strip() and opu.strip() not in names:
-                names.append(opu.strip())
+    for chunk in chunks:
+        templates = chunk.get("templates") if isinstance(chunk, dict) else None
+        for t in templates if isinstance(templates, list) else []:
+            if isinstance(t, dict) and t.get("template") == "servo_channel_two_rest":
+                opu = t.get("opu")
+                if isinstance(opu, str) and opu.strip() and opu.strip() not in names:
+                    names.append(opu.strip())
     return names
+
+
+def _mapping_parse_error(mapping: Any, exc: BaseException) -> str:
+    """Prefix a connectivity parse failure with the mapping that failed."""
+    detail = str(exc)
+    if (
+        isinstance(mapping, dict)
+        and isinstance(mapping.get("src"), str)
+        and isinstance(mapping.get("dst"), str)
+    ):
+        src, dst = mapping["src"], mapping["dst"]
+        prefix = f"mapping {src} -> {dst}: "
+        if not detail.startswith(prefix):
+            return prefix + detail
+    return detail
 
 
 def expand_spec(
@@ -1564,24 +1621,44 @@ def expand_spec(
                 ctype,
                 a.get("modulators"),
             )
-        for m in spec.get("morphologies") or []:
-            plan.add_morphology(str(m.get("name")), str(m.get("type")), m.get("parameters"))
+        for index, morph in enumerate(spec.get("morphologies") or []):
+            # A parse error must not abort the rest of the spec: ports are read later, and
+            # stopping here reported "no declared ports" for a block that declared them.
+            try:
+                if not isinstance(morph, dict):
+                    raise SpecError(f"morphologies[{index}] must be an object")
+                name = str(morph.get("name"))
+                parameters = morph.get("parameters")
+                if not isinstance(parameters, dict):
+                    raise SpecError(
+                        f"morphology '{name}' rejected: morphology_parameters must be an object"
+                    )
+                plan.add_morphology(name, str(morph.get("type")), parameters)
+            except (SpecError, AttributeError, TypeError) as exc:
+                errors.append(str(exc))
         for mp in spec.get("mappings") or []:
-            if not (
-                isinstance(mp.get("src"), str)
-                and isinstance(mp.get("dst"), str)
-                and isinstance(mp.get("rules"), list)
-                and mp["rules"]
-            ):
-                raise SpecError(f"mapping {mp!r} needs 'src', 'dst' and a non-empty 'rules' list")
-            plan.add_rules(
-                mp["src"],
-                mp["dst"],
-                mp["rules"],
-                bool(mp.get("replace", False)),
-                mp.get("modulators"),
-                bool(mp.get("frozen", False)),
-            )
+            try:
+                if not (
+                    isinstance(mp, dict)
+                    and isinstance(mp.get("src"), str)
+                    and isinstance(mp.get("dst"), str)
+                    and isinstance(mp.get("rules"), list)
+                    and mp["rules"]
+                ):
+                    raise SpecError(
+                        f"mapping {mp!r} needs 'src', 'dst' and a non-empty 'rules' list"
+                    )
+                plan.add_rules(
+                    mp["src"],
+                    mp["dst"],
+                    mp["rules"],
+                    bool(mp.get("replace", False)),
+                    mp.get("modulators"),
+                    bool(mp.get("frozen", False)),
+                    bool(mp.get("reset_weights", False)),
+                )
+            except (SpecError, AttributeError, TypeError) as exc:
+                errors.append(_mapping_parse_error(mp, exc))
         for d in spec.get("delete") or []:
             if not (
                 isinstance(d, dict)
@@ -1656,6 +1733,339 @@ def expand_spec(
     return report, plan
 
 
+_REGION_ENTRY_KEYS = {
+    "region",
+    "defaults",
+    "areas",
+    "morphologies",
+    "mappings",
+    "templates",
+    "delete",
+    "edit_areas",
+    "ports",
+    "port_encoding",
+}
+
+
+def _region_label(plan: Plan, index: int) -> str:
+    region = plan.region or {}
+    title = region.get("title") or region.get("region_id")
+    return str(title) if title else f"regions[{index}]"
+
+
+def region_set_calls(plans: list[Plan], link_plan: Plan) -> list[dict[str, Any]]:
+    """Calls for every region, in order, then the cross-region links. ``n`` is renumbered."""
+    calls: list[dict[str, Any]] = []
+    for plan in plans:
+        calls.extend(calls_for(plan))
+    calls.extend(calls_for(link_plan))
+    for n, call in enumerate(calls, start=1):
+        call["n"] = n
+    return calls
+
+
+def _anchor(position: Any) -> list[int] | None:
+    """``[x, y, z]`` ints, or None when the position is missing or not a point."""
+    if not isinstance(position, list) or len(position) != 3:
+        return None
+    try:
+        return [int(position[0]), int(position[1]), int(position[2])]
+    except (TypeError, ValueError):
+        return None
+
+
+def placement_problems_for(areas: list[dict[str, Any]]) -> list[str]:
+    """Origin-exclusion and label-spacing problems among areas this spec creates.
+
+    Existing live areas are not read. Each problem names the area and the rule it breaks.
+    """
+    problems: list[str] = []
+    geometry: dict[str, Any] = {}
+    for area in areas:
+        name = area.get("name")
+        label = name.strip() if isinstance(name, str) and name.strip() else "area"
+        anchor = _anchor(area.get("position"))
+        if anchor is None:
+            continue
+        origin = check_origin_exclusion(anchor)
+        if origin:
+            problems.append(f"{label}: {origin}")
+        close = check_min_separation_to_existing(anchor, geometry)
+        if close:
+            problems.append(f"{label}: {close}")
+        key = label if label not in geometry else f"{label}_{len(geometry)}"
+        geometry[key] = {"cortical_name": label, "coordinates_3d": anchor}
+    return problems
+
+
+def _modulator_ids(value: Any) -> int:
+    """How many modulator id strings a list holds."""
+    if not isinstance(value, list):
+        return 0
+    return sum(1 for item in value if isinstance(item, str) and item.strip())
+
+
+def modulator_count(plans: list[Plan]) -> int:
+    """Modulator ids on areas and on mapping rules (mapping-level ids are copied onto rules)."""
+    total = 0
+    for plan in plans:
+        for area in plan.areas:
+            total += _modulator_ids(area.get("modulators"))
+        for mapping in plan.mappings.values():
+            for rule_ in mapping.get("rules") or []:
+                if isinstance(rule_, dict):
+                    total += _modulator_ids(rule_.get("modulators"))
+    return total
+
+
+def calls_by_kind(calls: list[dict[str, Any]]) -> dict[str, int]:
+    """How many planned calls there are of each kind, in first-seen order."""
+    counts: dict[str, int] = {}
+    for call in calls:
+        kind = call.get("call")
+        if isinstance(kind, str) and kind:
+            counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def _summary_count(report: dict[str, Any], key: str, fallback: int) -> int:
+    """An integer from the expander's ``summary``, or ``fallback`` when it is absent."""
+    summary = report.get("summary")
+    if isinstance(summary, dict):
+        value = summary.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return fallback
+
+
+def present_dry_run_report(
+    report: dict[str, Any],
+    plans: list[Plan],
+    planned_calls: list[dict[str, Any]],
+    *,
+    include_calls: bool,
+) -> dict[str, Any]:
+    """Shape a dry-run reply. The call list is attached only when ``include_calls`` is set.
+
+    ``errors`` and ``warnings`` stay as the expander wrote them. ``counts`` (areas, mappings,
+    modulators, calls by kind) and ``placement_problems`` are always filled from the plan.
+    A non-empty ``calls`` list already on ``report`` is dropped unless ``include_calls`` is set.
+    An empty list (a failed validation) is left in place.
+    """
+    areas = [area for plan in plans for area in plan.areas]
+    report["counts"] = {
+        "areas": _summary_count(report, "areas", sum(len(plan.areas) for plan in plans)),
+        "mappings": _summary_count(report, "mappings", sum(len(plan.mappings) for plan in plans)),
+        "modulators": modulator_count(plans),
+        "calls_by_kind": calls_by_kind(planned_calls),
+    }
+    report["placement_problems"] = placement_problems_for(areas)
+    if include_calls:
+        if not report.get("calls"):
+            report["calls"] = planned_calls
+    elif report.get("calls"):
+        del report["calls"]
+    return report
+
+
+def stamp_region_coordinates(plans: list[Plan], regions: dict[str, Any]) -> dict[str, list[int]]:
+    """Fill each new region that omitted ``coordinates_2d``, one step past the last sibling.
+
+    Regions earlier in the spec count as siblings, so two omitted positions do not land on
+    the same cell. Returns ``{title: [x, y]}`` for the ones this call placed.
+    """
+    working = dict(regions)
+    root = next(
+        (
+            rid
+            for rid, entry in working.items()
+            if isinstance(entry, dict) and entry.get("parent_region_id") is None
+        ),
+        None,
+    )
+    placed: dict[str, list[int]] = {}
+    for index, plan in enumerate(plans):
+        region = plan.region or {}
+        if "title" not in region or region.get("coordinates_2d") is not None:
+            continue
+        coords = auto_region_2d(working, region.get("parent_region_id"))
+        region["coordinates_2d"] = coords
+        parent = region.get("parent_region_id") or root
+        working[f"__spec_{index}"] = {"parent_region_id": parent, "coordinate_2d": coords}
+        placed[str(region["title"])] = coords
+    return placed
+
+
+def _cross_link_direction_errors(plans: list[Plan], link_plan: Plan) -> list[str]:
+    """Apply the single-region 409 port rule to links, then drop the temporary edges."""
+    owner = {a["name"]: plan for plan in plans for a in plan.areas}
+    grouped: dict[int, list[tuple[str, str]]] = {}
+    for src, dst in link_plan.mappings:
+        for name in (src, dst):
+            plan = owner.get(name)
+            if plan is None:
+                continue
+            grouped.setdefault(plans.index(plan), []).append((src, dst))
+    errors: list[str] = []
+    for index, edges in grouped.items():
+        plan = plans[index]
+        added: list[tuple[str, str]] = []
+        for src, dst in edges:
+            key = (src, dst)
+            if key in plan.mappings:
+                continue
+            plan.mappings[key] = link_plan.mappings[key]
+            added.append(key)
+        errors.extend(plan.port_direction_errors())
+        for key in added:
+            del plan.mappings[key]
+    return errors
+
+
+def expand_region_set(
+    spec: Any, coders: dict[str, UnitCoding] | None = None
+) -> tuple[dict[str, Any], list[Plan], Plan]:
+    """Expand a ``regions`` + ``links`` spec into one plan per region and one plan of links.
+
+    Each region entry is expanded by :func:`expand_spec`. ``links`` are mappings between
+    regions (an end that no region creates is an existing area). The report's ``calls`` list
+    every region's calls, then the links. On any error, ``calls`` is empty.
+    """
+    link_plan = Plan()
+    if not isinstance(spec, dict):
+        empty: dict[str, Any] = {
+            "valid": False,
+            "errors": ["spec must be a JSON object"],
+            "warnings": [],
+            "calls": [],
+        }
+        return empty, [], link_plan
+    errors: list[str] = []
+    mixed = sorted(set(spec) & _REGION_ENTRY_KEYS)
+    if mixed:
+        errors.append(
+            f"'regions' cannot be combined with {mixed}; put those keys inside each region"
+        )
+    extra = sorted(set(spec) - {"regions", "links"} - set(mixed))
+    if extra:
+        errors.append(f"unknown spec keys: {extra}")
+    entries = spec.get("regions")
+    if not isinstance(entries, list) or not entries:
+        errors.append("'regions' must be a non-empty list of region specs")
+        entries = []
+    plans: list[Plan] = []
+    warnings: list[str] = []
+    per_region: list[dict[str, Any]] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            errors.append(f"regions[{index}] must be an object")
+            plans.append(Plan())
+            per_region.append({"title": f"regions[{index}]", "ports": {}, "sizing": {}})
+            continue
+        region_report, plan = expand_spec(entry, coders)
+        plans.append(plan)
+        label = _region_label(plan, index)
+        errors.extend(f"{label}: {err}" for err in region_report["errors"])
+        warnings.extend(f"{label}: {warn}" for warn in region_report["warnings"])
+        per_region.append(
+            {
+                "title": label,
+                "ports": region_report.get("ports"),
+                "sizing": region_report.get("sizing"),
+                "summary": region_report.get("summary"),
+            }
+        )
+    seen_titles: dict[str, int] = {}
+    seen_areas: dict[str, str] = {}
+    seen_morphs: dict[str, str] = {}
+    for index, plan in enumerate(plans):
+        label = per_region[index]["title"]
+        if label in seen_titles:
+            errors.append(f"region title '{label}' is used twice")
+        seen_titles[label] = index
+        for area in plan.areas:
+            previous = seen_areas.get(area["name"])
+            if previous:
+                errors.append(f"area '{area['name']}' is defined in '{previous}' and '{label}'")
+            else:
+                seen_areas[area["name"]] = label
+        for morph in plan.morphologies:
+            previous = seen_morphs.get(morph["name"])
+            if previous:
+                errors.append(
+                    f"morphology '{morph['name']}' is defined in '{previous}' and '{label}'"
+                )
+            else:
+                seen_morphs[morph["name"]] = label
+    raw_links = spec.get("links") or []
+    if not isinstance(raw_links, list):
+        errors.append("'links' must be a list of mappings")
+        raw_links = []
+    for link in raw_links:
+        if not (
+            isinstance(link, dict)
+            and isinstance(link.get("src"), str)
+            and isinstance(link.get("dst"), str)
+            and isinstance(link.get("rules"), list)
+            and link["rules"]
+        ):
+            errors.append(f"link {link!r} needs 'src', 'dst' and a non-empty 'rules' list")
+            continue
+        src, dst = link["src"].strip(), link["dst"].strip()
+        src_owner = seen_areas.get(src)
+        dst_owner = seen_areas.get(dst)
+        if src_owner is None and dst_owner is None:
+            errors.append(f"link {src} -> {dst} touches none of the regions in this spec")
+            continue
+        if src_owner is not None and src_owner == dst_owner:
+            errors.append(
+                f"link {src} -> {dst} stays inside '{src_owner}'; put it in that region's mappings"
+            )
+            continue
+        try:
+            link_plan.add_rules(
+                src,
+                dst,
+                link["rules"],
+                bool(link.get("replace", False)),
+                link.get("modulators"),
+                bool(link.get("frozen", False)),
+                bool(link.get("reset_weights", False)),
+            )
+        except SpecError as exc:
+            errors.append(str(exc))
+    if not errors and link_plan.mappings:
+        scratch = Plan()
+        scratch.areas = [area for plan in plans for area in plan.areas]
+        scratch.mappings = link_plan.mappings
+        try:
+            check_memory_wiring(scratch)
+        except SpecError as exc:
+            errors.append(str(exc))
+    if not errors and link_plan.mappings:
+        errors.extend(_cross_link_direction_errors(plans, link_plan))
+    owned = set(seen_areas)
+    external = sorted({name for pair in link_plan.mappings for name in pair} - owned)
+    report: dict[str, Any] = {
+        "valid": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "regions": per_region,
+        "ports": {row["title"]: row["ports"] for row in per_region},
+        "sizing": {row["title"]: row["sizing"] for row in per_region},
+        "links": [{"src": mp["src"], "dst": mp["dst"]} for mp in link_plan.mappings.values()],
+        "external": external,
+        "summary": {
+            "regions": len([p for p in plans if p.region or p.areas]),
+            "areas": sum(len(p.areas) for p in plans),
+            "mappings": sum(len(p.mappings) for p in plans) + len(link_plan.mappings),
+            "links": len(link_plan.mappings),
+        },
+        "calls": region_set_calls(plans, link_plan) if not errors else [],
+    }
+    return report, plans, link_plan
+
+
 # ------------------------------------------------------------------ execution
 
 
@@ -1693,8 +2103,10 @@ async def execute_plan(client: Any, plan: Plan) -> dict[str, Any]:
     """Run a plan through the client's create and mapping paths, then verify it.
 
     Stops at the first failure and rolls back what this call created (its areas, then its
-    region); morphologies stay and are listed. Returns ``{created, failed, verification}``
-    plus ``rolled_back`` after a failure that had created something.
+    region); morphologies stay and are listed. A mapping it wrote between two areas it did
+    not create gets its earlier rules back, or is deleted when it had none. Returns
+    ``{created, failed, verification}`` plus ``rolled_back`` and ``restored_mappings`` after
+    a failure that had changed something.
     """
     created: dict[str, Any] = {
         "region_id": None,
@@ -1705,11 +2117,73 @@ async def execute_plan(client: Any, plan: Plan) -> dict[str, Any]:
         "edits": [],
         "deleted_mappings": [],
         "frozen_mappings": [],
+        "weights": [],
     }
-    outcome = await _run_plan(client, plan, created)
+    undo: list[tuple[str, str, str, list[dict[str, Any]]]] = []
+    outcome = await _run_plan(client, plan, created, undo)
+    if outcome.get("failed") and undo:
+        outcome["restored_mappings"] = await _restore_mappings(client, undo)
     if outcome.get("failed") and (created["areas"] or created["region_id"]):
         outcome["rolled_back"] = await _rollback(client, plan, created)
     return outcome
+
+
+async def _restore_mappings(
+    client: Any, undo: list[tuple[str, str, str, list[dict[str, Any]]]]
+) -> dict[str, Any]:
+    """Put back the rules each written mapping had before this call, newest first."""
+    restored: list[str] = []
+    errors: list[str] = []
+    for label, src_id, dst_id, prior in reversed(undo):
+        if prior:
+            res = await client.update_cortical_mapping(src_id, dst_id, prior)
+        else:
+            res = await client.delete_cortical_mapping(src_id, dst_id)
+        if _is_error(res):
+            errors.append(f"{label}: {res.get('message') or res.get('error')}")
+        else:
+            restored.append(label)
+    return {"restored": restored, "errors": errors}
+
+
+async def execute_region_set(client: Any, plans: list[Plan], link_plan: Plan) -> dict[str, Any]:
+    """Run each region plan, then the cross-region links.
+
+    A failure rolls back that region (via :func:`execute_plan`) and every new region earlier
+    in the spec. An existing region that the spec only edited is not deleted.
+    """
+    made: list[tuple[Plan, dict[str, Any]]] = []
+    verifications: list[Any] = []
+    for plan in plans:
+        outcome = await execute_plan(client, plan)
+        if outcome.get("failed"):
+            earlier = [
+                await _rollback(client, prev_plan, prev_created)
+                for prev_plan, prev_created in reversed(made)
+            ]
+            if earlier:
+                outcome["rolled_back_earlier_regions"] = earlier
+            return outcome
+        made.append((plan, outcome["created"]))
+        verifications.append(outcome.get("verification"))
+    link_verification = None
+    if link_plan.mappings:
+        link_out = await execute_plan(client, link_plan)
+        if link_out.get("failed"):
+            link_out["rolled_back_earlier_regions"] = [
+                await _rollback(client, prev_plan, prev_created)
+                for prev_plan, prev_created in reversed(made)
+            ]
+            return link_out
+        link_verification = link_out.get("verification")
+    return {
+        "created": {
+            "regions": [created for _, created in made],
+            "links": [{"src": mp["src"], "dst": mp["dst"]} for mp in link_plan.mappings.values()],
+        },
+        "failed": None,
+        "verification": {"regions": verifications, "links": link_verification},
+    }
 
 
 async def _rollback(client: Any, plan: Plan, created: dict[str, Any]) -> dict[str, Any]:
@@ -1738,7 +2212,12 @@ async def _rollback(client: Any, plan: Plan, created: dict[str, Any]) -> dict[st
     }
 
 
-async def _run_plan(client: Any, plan: Plan, created: dict[str, Any]) -> dict[str, Any]:
+async def _run_plan(
+    client: Any,
+    plan: Plan,
+    created: dict[str, Any],
+    undo: list[tuple[str, str, str, list[dict[str, Any]]]],
+) -> dict[str, Any]:
     from feagi_mcp.synapse_counts import edge_synapse_counts
 
     live = await client.get_cortical_id_name_mapping()
@@ -1907,11 +2386,17 @@ async def _run_plan(client: Any, plan: Plan, created: dict[str, Any]) -> dict[st
     for mp in plan.mappings.values():
         src_id, dst_id = ids[mp["src"]], ids[mp["dst"]]
         rules = list(mp["rules"])
-        if not mp["replace"] and (mp["src"] not in own or mp["dst"] not in own):
+        between_existing = mp["src"] not in own and mp["dst"] not in own
+        prior: list[dict[str, Any]] = []
+        if between_existing or (
+            not mp["replace"] and (mp["src"] not in own or mp["dst"] not in own)
+        ):
             current = await client.get_cortical_mapping(src_id, dst_id)
             old = current.get("rules") if isinstance(current, dict) else None
             if isinstance(old, list):
-                rules = [r for r in old if isinstance(r, dict)] + rules
+                prior = [r for r in old if isinstance(r, dict)]
+        if not mp["replace"]:
+            rules = prior + rules
         res = await client.update_cortical_mapping(src_id, dst_id, rules)
         if _is_error(res):
             return {
@@ -1921,6 +2406,31 @@ async def _run_plan(client: Any, plan: Plan, created: dict[str, Any]) -> dict[st
                     "detail": res,
                 },
             }
+        if between_existing:
+            undo.append((f"{mp['src']} -> {mp['dst']}", src_id, dst_id, prior))
+        if mp["replace"] or mp["reset_weights"]:
+            weights = "kept"
+            if mp["reset_weights"]:
+                label = f"{mp['src']} -> {mp['dst']}"
+                stored = await client.get_cortical_mapping(src_id, dst_id)
+                stored_rules = stored.get("rules") if isinstance(stored, dict) else None
+                if not isinstance(stored_rules, list) or len(stored_rules) != len(rules):
+                    return {
+                        "created": created,
+                        "failed": {
+                            "step": f"read back {label} before reset_weights",
+                            "detail": {"sent_rules": len(rules), "stored": stored},
+                        },
+                    }
+                reset = await reset_mapping_native_first(client, src_id, dst_id)
+                if _is_error(reset):
+                    return {
+                        "created": created,
+                        "failed": {"step": f"reset_weights {label}", "detail": reset},
+                    }
+                # The native route always resets; the recreate path reports what it measured.
+                weights = "reset" if reset.get("weights_reset", True) else "kept"
+            created["weights"].append({"src": mp["src"], "dst": mp["dst"], "weights": weights})
         if mp["frozen"]:
             frozen_step = f"freeze {mp['src']} -> {mp['dst']}"
             res = await client.set_mapping_plasticity_frozen(src_id, dst_id, True)

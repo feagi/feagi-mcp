@@ -635,8 +635,10 @@ class TestNeuronInspection:
         assert result["direction"] == "both"
         assert result["outgoing_synapse_count"] == 1
         assert result["incoming_synapse_count"] == 1
-        assert result["outgoing"] == out
-        assert result["incoming"] == ins
+        # edges are paged by default (even a small list), so each side is a page, not a raw list
+        assert result["outgoing"]["synapses"] == out
+        assert result["incoming"]["synapses"] == ins
+        assert result["outgoing"]["next_offset"] is None
         assert mock_client._client.get.call_count == 2
         urls = [c[0][0] for c in mock_client._client.get.call_args_list]
         assert any(str(u).endswith("/synapses") and "/incoming" not in str(u) for u in urls)

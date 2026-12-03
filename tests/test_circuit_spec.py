@@ -11,6 +11,8 @@ from feagi_mcp.circuit_spec import (
     apply_property_schema,
     coding_areas_of,
     execute_plan,
+    execute_region_set,
+    expand_region_set,
     predicted_step_bursts,
 )
 from feagi_mcp.circuit_spec import expand_spec as _expand_spec
@@ -532,7 +534,10 @@ async def test_execute_plan_reports_reused_morphology() -> None:
 async def test_client_tool_defaults_to_dry_run_and_rejects_bad_json() -> None:
     client = FeagiClient()
     report = await client.build_circuit_from_spec(json.dumps(ONSET))
-    assert report["dry_run"] is True and report["valid"] and report["calls"]
+    assert report["dry_run"] is True and report["valid"] and "calls" not in report
+    assert report["counts"]["calls_by_kind"]
+    detailed = await client.build_circuit_from_spec(json.dumps(ONSET), include_calls=True)
+    assert detailed["calls"]
     bad = await client.build_circuit_from_spec("{nope")
     assert bad["valid"] is False and "Invalid JSON" in bad["errors"][0]
     invalid = await client.build_circuit_from_spec('{"templates": [{"template": "x"}]}', False)
@@ -611,14 +616,14 @@ async def test_region_without_coordinates_2d_is_placed_after_the_siblings() -> N
 
     client.get_regions_members = members  # type: ignore[method-assign]
     spec = {"region": {"title": "New Circuit", "coordinates_3d": [100, 100, 100]}}
-    report = await client.build_circuit_from_spec(json.dumps(spec))
+    report = await client.build_circuit_from_spec(json.dumps(spec), include_calls=True)
     assert report["valid"], report["errors"]
     assert report["region_coordinates_2d"]["placed"] == [3282, 126]
     assert report["calls"][0]["args"]["coordinates_2d"] == [3282, 126]
 
 
 async def test_given_coordinates_2d_are_sent_unchanged() -> None:
-    report = await FeagiClient().build_circuit_from_spec(json.dumps(ONSET))
+    report = await FeagiClient().build_circuit_from_spec(json.dumps(ONSET), include_calls=True)
     assert report["calls"][0]["args"]["coordinates_2d"] == [0, 0]
     assert "region_coordinates_2d" not in report
 
@@ -702,7 +707,8 @@ async def test_dry_run_checks_properties_against_the_live_schema() -> None:
 
     client.get_area_parameter_schema = schema  # type: ignore[method-assign]
     good = await client.build_circuit_from_spec(
-        json.dumps(_with_props({"neuron_excitability": 100}))
+        json.dumps(_with_props({"neuron_excitability": 100})),
+        include_calls=True,
     )
     assert good["valid"] and any("percent" in w for w in good["warnings"])
     sent = good["calls"][1]["args"]["properties"]
@@ -842,6 +848,45 @@ async def test_delete_runs_before_the_mapping_that_replaces_it() -> None:
     assert out["created"]["deleted_mappings"] == [{"src": "Old", "dst": "Other"}]
     kinds = [k for k, _ in brain.log]
     assert kinds.index("delete_mapping") < kinds.index("mapping")
+
+
+async def test_failure_restores_mappings_written_between_existing_areas() -> None:
+    rule = [{"morphology": "block_to_block", "psc": 1}]
+    spec = {
+        "region": {"region_id": "R1"},
+        "mappings": [
+            {"src": "Old", "dst": "Other", "rules": rule, "replace": True},
+            {"src": "Other", "dst": "Old", "rules": rule},
+            {"src": "Old", "dst": "Old", "rules": rule},
+        ],
+    }
+    report, plan = expand_spec(spec)
+    assert report["valid"], report["errors"]
+    brain = EditBrain(existing={"id_Old": "Old", "id_Other": "Other"})
+
+    async def prior(src: str, _dst: str) -> dict[str, Any]:
+        return {"rules": [{"morphology_id": "old"}] if src == "id_Old" else []}
+
+    async def write(src: str, dst: str, rules: list[Any]) -> dict[str, Any]:
+        brain.log.append(("mapping", (src, dst, len(rules))))
+        if (src, dst) == ("id_Old", "id_Old") and len(rules) > 1:
+            return {"error": "HTTP 500", "message": "boom"}
+        return {"success": True}
+
+    brain.get_cortical_mapping = prior  # type: ignore[method-assign]
+    brain.update_cortical_mapping = write  # type: ignore[method-assign]
+    out = await execute_plan(brain, plan)
+    assert out["failed"]["step"] == "update_cortical_mapping Old -> Old"
+    assert out["restored_mappings"] == {
+        "restored": ["Other -> Old", "Old -> Other"],
+        "errors": [],
+    }
+    tail = brain.log[-2:]
+    assert tail == [
+        ("delete_mapping", ("id_Other", "id_Old")),
+        ("mapping", ("id_Old", "id_Other", 1)),
+    ]
+    assert out["rolled_back"]["region_removed"] is False
 
 
 async def test_edit_areas_updates_members_of_the_existing_region() -> None:
@@ -1097,6 +1142,117 @@ async def test_execute_plan_stops_when_freeze_fails_or_is_not_read_back(
     _, plan = expand_spec(_frozen_spec())
     out = await execute_plan(FreezeBrain(put, read), plan)
     assert out["failed"]["step"] == "freeze Mem -> Out"
+
+
+class ResetBrain(MemBrain):
+    """MemBrain that stores each mapping's rules and has FEAGI's native weight-reset route."""
+
+    def __init__(self, native: dict[str, Any] | None = None, drop_rules: bool = False) -> None:
+        super().__init__()
+        self.native = native if native is not None else {"synapses_reset": 4, "weight": 1.0}
+        self.drop_rules = drop_rules
+        self.stored: dict[tuple[str, str], list[Any]] = {}
+
+    async def get_cortical_mapping(self, src: str, dst: str) -> dict[str, Any]:
+        return {"rules": list(self.stored.get((src, dst), []))}
+
+    async def update_cortical_mapping(self, src: str, dst: str, rules: list[Any]) -> dict[str, Any]:
+        self.stored[(src, dst)] = [] if self.drop_rules else list(rules)
+        return await super().update_cortical_mapping(src, dst, rules)
+
+    async def reset_mapping_weights_native(self, src: str, dst: str) -> dict[str, Any]:
+        self.log.append(("reset", (src, dst)))
+        return self.native
+
+
+def _reset_spec(**flags: Any) -> dict[str, Any]:
+    spec = _mem_spec()
+    spec["mappings"][1].update(flags)
+    return spec
+
+
+def test_reset_weights_is_a_per_mapping_flag_listed_in_the_dry_run() -> None:
+    report, plan = expand_spec(_reset_spec(reset_weights=True))
+    assert report["valid"], report["errors"]
+    assert plan.mappings[("Mem", "Out")]["reset_weights"] is True
+    assert plan.mappings[("In", "Mem")]["reset_weights"] is False
+    resets = [c for c in report["calls"] if c["call"] == "reset_mapping_weights"]
+    assert [c["args"] for c in resets] == [{"src_area": "Mem", "dst_area": "Out"}]
+    names = [c["call"] for c in report["calls"]]
+    assert names[names.index("reset_mapping_weights") - 1] == "update_cortical_mapping"
+
+
+def test_reset_weights_defaults_to_false_and_replace_does_not_imply_it() -> None:
+    report, plan = expand_spec(_reset_spec(replace=True))
+    assert report["valid"], report["errors"]
+    assert all(mp["reset_weights"] is False for mp in plan.mappings.values())
+    assert not any(c["call"] == "reset_mapping_weights" for c in report["calls"])
+
+
+async def test_execute_plan_resets_flagged_mapping_after_rules_are_read_back() -> None:
+    _, plan = expand_spec(_reset_spec(replace=True, reset_weights=True))
+    brain = ResetBrain()
+    out = await execute_plan(brain, plan)
+    assert out["failed"] is None, out
+    kinds = [k for k, _ in brain.log]
+    assert kinds.count("reset") == 1  # only the flagged mapping, never every mapping
+    assert kinds[kinds.index("reset") - 1] == "mapping"  # the rules go in first
+    assert out["created"]["weights"] == [{"src": "Mem", "dst": "Out", "weights": "reset"}]
+
+
+async def test_execute_plan_reports_kept_weights_for_a_replaced_unflagged_mapping() -> None:
+    _, plan = expand_spec(_reset_spec(replace=True))
+    brain = ResetBrain()
+    out = await execute_plan(brain, plan)
+    assert out["failed"] is None, out
+    assert "reset" not in [k for k, _ in brain.log]
+    assert out["created"]["weights"] == [{"src": "Mem", "dst": "Out", "weights": "kept"}]
+
+
+async def test_execute_plan_without_flags_makes_no_reset_and_reports_no_weights() -> None:
+    _, plan = expand_spec(_mem_spec())
+    brain = ResetBrain()
+    out = await execute_plan(brain, plan)
+    assert out["failed"] is None, out
+    assert "reset" not in [k for k, _ in brain.log]
+    assert out["created"]["weights"] == []
+
+
+async def test_execute_plan_stops_before_reset_when_rules_do_not_read_back() -> None:
+    _, plan = expand_spec(_reset_spec(reset_weights=True))
+    brain = ResetBrain(drop_rules=True)
+    out = await execute_plan(brain, plan)
+    assert out["failed"]["step"] == "read back Mem -> Out before reset_weights"
+    assert "reset" not in [k for k, _ in brain.log]
+
+
+async def test_execute_plan_stops_when_the_reset_fails() -> None:
+    _, plan = expand_spec(_reset_spec(reset_weights=True))
+    brain = ResetBrain(native={"error": "HTTP 500", "message": "boom"})
+    out = await execute_plan(brain, plan)
+    assert out["failed"]["step"] == "reset_weights Mem -> Out"
+    assert out["created"]["weights"] == []
+
+
+async def test_execute_plan_resets_before_freezing_the_same_mapping() -> None:
+    class Both(ResetBrain):
+        async def set_mapping_plasticity_frozen(
+            self, src: str, dst: str, frozen: bool
+        ) -> dict[str, Any]:
+            self.log.append(("freeze", (src, dst, frozen)))
+            return {"frozen": True}
+
+        async def get_mapping_plasticity_frozen(self, _src: str, _dst: str) -> dict[str, Any]:
+            return {"frozen": True}
+
+    spec = _frozen_spec()
+    spec["mappings"][1]["reset_weights"] = True
+    _, plan = expand_spec(spec)
+    brain = Both()
+    out = await execute_plan(brain, plan)
+    assert out["failed"] is None, out
+    kinds = [k for k, _ in brain.log]
+    assert kinds.index("reset") < kinds.index("freeze")
 
 
 async def test_execute_plan_builds_memory_area_with_modulators() -> None:
@@ -1478,6 +1634,40 @@ def test_explicit_direction_replaces_template_default() -> None:
     assert report["ports"] == {"inputs": [], "outputs": ["S_Delay"]}
 
 
+def test_morphology_parse_error_keeps_declared_ports() -> None:
+    """A bad morphology must not be reported as a block with no ports."""
+    report, _ = expand_spec(
+        {
+            "region": REGION,
+            "areas": [
+                {"name": "In", "dimensions": [1, 1, 1], "position": [0, 0, 0]},
+                {"name": "Out", "dimensions": [1, 1, 1], "position": [40, 0, 0]},
+            ],
+            "ports": {"inputs": ["In"], "outputs": ["Out"]},
+            "morphologies": [
+                {
+                    "name": "bad_shift",
+                    "type": "patterns",
+                    "parameters": {"patterns": ["nope"]},
+                }
+            ],
+            "mappings": [
+                {
+                    "src": "In",
+                    "dst": "Out",
+                    "rules": [{"morphology": "bad_shift", "psc": "wide"}],
+                }
+            ],
+        }
+    )
+    assert report["valid"] is False
+    assert report["errors"]
+    assert "bad_shift" in report["errors"][0]
+    assert any(err.startswith("mapping In -> Out:") for err in report["errors"])
+    assert not any("no declared ports" in warning for warning in report["warnings"])
+    assert report["ports"] == {"inputs": ["In"], "outputs": ["Out"]}
+
+
 def test_no_ports_warns_and_makes_no_region_update() -> None:
     report, _ = expand_spec(
         {"region": REGION, "areas": [{"name": "A", "dimensions": [1, 1, 1], "position": [0, 0, 0]}]}
@@ -1682,3 +1872,292 @@ async def test_spec_mapping_on_a_live_edge_appends_unless_replace() -> None:
         brain = FakeBrain(existing={"id_Old": "Old", "id_Other": "Other"})
         await execute_plan(brain, plan)
         assert ("mapping", ("id_Old", "id_Other", expected)) in brain.log
+
+
+# ----------------------------------------------------------- several regions, one call
+
+
+def _region(title: str, x: int, areas: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "region": {"title": title, "coordinates_2d": [x, 0], "coordinates_3d": [x, 0, 0]},
+        "areas": areas,
+    }
+    entry.update(extra)
+    return entry
+
+
+def _box(name: str) -> dict[str, Any]:
+    return {"name": name, "dimensions": [1, 1, 1]}
+
+
+def _two_regions(**over: Any) -> dict[str, Any]:
+    spec: dict[str, Any] = {
+        "regions": [
+            _region("Source", 0, [_box("Out")], ports={"outputs": ["Out"]}),
+            _region(
+                "Gate Block",
+                400,
+                [
+                    _box("Pulse"),
+                    {"name": "Phase", "dimensions": [1, 1, 8]},
+                    _box("Target"),
+                ],
+                templates=[
+                    {
+                        "template": "phase_window_gate",
+                        "name": "Win",
+                        "pulse": "Pulse",
+                        "phase": "Phase",
+                        "target": "Target",
+                        "phase_bins": 8,
+                        "window": "2..4",
+                        "threshold": 2,
+                        "pulse_psc": 2,
+                    }
+                ],
+                ports={"inputs": ["Pulse", "Phase"], "outputs": ["Target"]},
+            ),
+        ],
+        "links": [
+            {"src": "Out", "dst": "Pulse", "rules": [{"morphology": "block_to_block", "psc": 1}]}
+        ],
+    }
+    spec.update(over)
+    return spec
+
+
+def test_region_set_builds_both_regions_then_the_link() -> None:
+    report, plans, _links = expand_region_set(_two_regions())
+    assert report["valid"], report["errors"]
+    assert report["ports"]["Source"]["outputs"] == ["Out"]
+    assert "Win" in report["sizing"]["Gate Block"]
+    assert report["sizing"]["Gate Block"]["Win"]["inhibited_bins"] == [0, 1, 5, 6, 7]
+    kinds = [c["call"] for c in report["calls"]]
+    assert kinds.count("create_brain_region") == 2
+    second = kinds.index("create_brain_region", 1)
+    assert kinds.index("create_cortical_area") < second
+    link_at = next(
+        i
+        for i, c in enumerate(report["calls"])
+        if c["call"] == "update_cortical_mapping" and c["args"]["src_area"] == "Out"
+    )
+    area_calls = [i for i, c in enumerate(report["calls"]) if c["call"] == "create_cortical_area"]
+    assert link_at > area_calls[-1]
+    assert plans[1].areas  # the gate region kept its areas after the direction check
+
+
+def test_region_set_rejects_a_duplicate_area_name() -> None:
+    spec = _two_regions()
+    spec["regions"][1]["areas"].append(_box("Out"))
+    report, _, _ = expand_region_set(spec)
+    assert not report["valid"] and any("defined in" in e for e in report["errors"])
+    assert report["calls"] == []
+
+
+def test_region_set_rejects_a_top_level_region_key() -> None:
+    spec = _two_regions()
+    spec["region"] = REGION
+    report, _, _ = expand_region_set(spec)
+    assert not report["valid"] and any("cannot be combined" in e for e in report["errors"])
+    assert report["calls"] == []
+
+
+def test_region_set_rejects_a_link_into_an_output_only_port() -> None:
+    spec = _two_regions()
+    spec["links"] = [
+        {"src": "Out", "dst": "Target", "rules": [{"morphology": "block_to_block", "psc": 1}]}
+    ]
+    report, _, _ = expand_region_set(spec)
+    assert not report["valid"]
+    assert any("cannot be a region output" in e for e in report["errors"])
+    assert report["calls"] == []
+
+
+def test_region_set_rejects_a_link_that_stays_inside_one_region() -> None:
+    spec = _two_regions()
+    spec["links"] = [
+        {"src": "Pulse", "dst": "Target", "rules": [{"morphology": "block_to_block", "psc": 1}]}
+    ]
+    report, _, _ = expand_region_set(spec)
+    assert not report["valid"] and any("stays inside" in e for e in report["errors"])
+
+
+class MultiBrain(FakeBrain):
+    """One id per created region, so a multi-region run can be checked and rolled back."""
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.by_region: dict[str, dict[str, Any]] = {}
+        self._n = 0
+
+    async def create_brain_region(self, **kw: Any) -> dict[str, Any]:
+        self._n += 1
+        rid = f"region-{self._n}"
+        self.log.append(("region", kw["title"]))
+        self.by_region[rid] = {"coordinate_2d": kw["coordinates_2d"], "areas": []}
+        return {"region_id": rid, "coordinate_2d": kw["coordinates_2d"]}
+
+    async def update_brain_region(self, region_id: str, props: dict[str, Any]) -> dict[str, Any]:
+        self.log.append(("region_update", region_id))
+        entry = self.by_region.setdefault(region_id, {})
+        for key, value in props.items():
+            if key.startswith("designated_"):
+                entry[key] = value
+        return {"message": "ok", "region_id": region_id}
+
+    async def get_regions_members(self) -> dict[str, Any]:
+        return self.by_region
+
+    async def create_cortical_area(self, **kw: Any) -> dict[str, Any]:
+        self.log.append(("area", kw["name"]))
+        if self.fail_on == kw["name"]:
+            return {"error": "HTTP 500", "message": "boom"}
+        cid = f"id_{kw['name']}"
+        self.live[cid] = kw["name"]
+        self.by_region[kw["brain_region_id"]]["areas"].append(cid)
+        return {
+            "cortical_id": cid,
+            "applied_properties": kw["properties"] or {},
+            "rejected_properties": {},
+        }
+
+
+async def test_region_set_run_writes_the_link_after_both_regions() -> None:
+    report, plans, links = expand_region_set(_two_regions())
+    assert report["valid"], report["errors"]
+    brain = MultiBrain()
+    out = await execute_region_set(brain, plans, links)
+    assert out["failed"] is None
+    titles = [title for kind, title in brain.log if kind == "region"]
+    assert titles == ["Source", "Gate Block"]
+    assert any(
+        kind == "mapping" and pair[0] == "id_Out" and pair[1] == "id_Pulse"
+        for kind, pair in brain.log
+    )
+    mapping_at = next(
+        i for i, (k, v) in enumerate(brain.log) if k == "mapping" and v[0] == "id_Out"
+    )
+    updates = [i for i, (k, _) in enumerate(brain.log) if k == "region_update"]
+    assert mapping_at > updates[-1]
+
+
+async def test_region_set_failure_rolls_back_the_earlier_region() -> None:
+    spec = {
+        "regions": [
+            _region("A", 0, [_box("Keep")], ports={"outputs": ["Keep"]}),
+            _region("B", 400, [_box("Boom")], ports={"outputs": ["Boom"]}),
+        ]
+    }
+    report, plans, links = expand_region_set(spec)
+    assert report["valid"], report["errors"]
+    brain = MultiBrain(fail_on="Boom")
+    out = await execute_region_set(brain, plans, links)
+    assert out["failed"]["step"] == "create_cortical_area Boom"
+    assert "id_Keep" not in brain.live
+    assert any(kind == "delete_region" for kind, _ in brain.log)
+    assert out["rolled_back_earlier_regions"][0]["areas_removed"] == ["Keep"]
+
+
+async def test_region_set_link_failure_removes_written_links_then_both_regions() -> None:
+    spec = _two_regions()
+    rule = [{"morphology": "block_to_block", "psc": 1}]
+    spec["links"].append({"src": "Out", "dst": "Phase", "rules": rule})
+    report, plans, links = expand_region_set(spec)
+    assert report["valid"], report["errors"]
+    brain = MultiBrain()
+
+    async def empty(_src: str, _dst: str) -> dict[str, Any]:
+        return {"rules": []}
+
+    async def write(src: str, dst: str, rules: list[Any]) -> dict[str, Any]:
+        brain.log.append(("mapping", (src, dst, len(rules))))
+        if (src, dst) == ("id_Out", "id_Phase"):
+            return {"error": "HTTP 500", "message": "boom"}
+        return {"success": True}
+
+    async def unlink(src: str, dst: str) -> dict[str, Any]:
+        brain.log.append(("delete_mapping", (src, dst)))
+        return {"message": "deleted"}
+
+    brain.get_cortical_mapping = empty  # type: ignore[method-assign]
+    brain.update_cortical_mapping = write  # type: ignore[method-assign]
+    brain.delete_cortical_mapping = unlink  # type: ignore[attr-defined]
+    out = await execute_region_set(brain, plans, links)
+    assert out["failed"]["step"] == "update_cortical_mapping Out -> Phase"
+    assert out["restored_mappings"]["restored"] == ["Out -> Pulse"]
+    assert ("delete_mapping", ("id_Out", "id_Pulse")) in brain.log
+    assert len(out["rolled_back_earlier_regions"]) == 2
+
+
+# Assistant reply budget (CLAUDE.md, "Watch feagi-mcp token cost"). Compact JSON, as sent.
+_DRY_RUN_REPLY_BUDGET_BYTES = 20_000
+
+
+def _reply_bytes(payload: dict[str, Any]) -> int:
+    """UTF-8 size of a tool reply dict, matching ``tool_reply_bytes`` for a dict."""
+    return len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+
+
+def _large_circuit_spec() -> dict[str, Any]:
+    """Forty areas and eighty mappings, one origin-exclusion anchor, one modulator.
+
+    One unknown key is injected so the dry run is invalid and must still name that error.
+    """
+    areas: list[dict[str, Any]] = []
+    for index in range(40):
+        area: dict[str, Any] = {
+            "name": f"N{index:02d}",
+            "dimensions": [1, 1, 1],
+            "position": [0, 0, 0] if index == 0 else [200 + index * 40, 200, 200],
+        }
+        if index == 1:
+            area["modulators"] = ["gain.a"]
+        areas.append(area)
+    pairs = [(i, (i + 1) % 40) for i in range(40)] + [(i, (i + 2) % 40) for i in range(40)]
+    mappings = [
+        {
+            "src": f"N{src:02d}",
+            "dst": f"N{dst:02d}",
+            "rules": [{"morphology": "block_to_block", "psc": 1}],
+        }
+        for src, dst in pairs
+    ]
+    return {
+        "region": {
+            "title": "Wide Circuit",
+            "coordinates_2d": [400, 0],
+            "coordinates_3d": [200, 200, 200],
+        },
+        "areas": areas,
+        "mappings": mappings,
+        "injected_error": "not-a-field",
+    }
+
+
+async def test_default_dry_run_reply_stays_under_budget_and_lists_errors() -> None:
+    """A 40-area spec's default dry run is compact; the call list is opt-in."""
+    client = FeagiClient()
+    raw = _large_circuit_spec()
+    valid_body = {k: v for k, v in raw.items() if k != "injected_error"}
+    valid = await client.build_circuit_from_spec(json.dumps(valid_body))
+    assert valid["valid"] is True and "calls" not in valid
+    assert valid["counts"]["areas"] >= 40 and valid["counts"]["mappings"] >= 80
+    assert _reply_bytes(valid) < _DRY_RUN_REPLY_BUDGET_BYTES
+    spec = json.dumps(raw)
+    default = await client.build_circuit_from_spec(spec)
+    verbose = await client.build_circuit_from_spec(spec, include_calls=True)
+    assert default["dry_run"] is True and default["valid"] is False
+    assert any("injected_error" in error for error in default["errors"])
+    assert default["counts"]["areas"] >= 40
+    assert default["counts"]["mappings"] >= 80
+    assert default["counts"]["modulators"] >= 1
+    assert default["counts"]["calls_by_kind"]["create_cortical_area"] >= 40
+    assert default["counts"]["calls_by_kind"]["update_cortical_mapping"] >= 80
+    assert default["placement_problems"]
+    assert any("origin" in problem for problem in default["placement_problems"])
+    assert default.get("calls") in (None, [])
+    assert "block_to_block" not in json.dumps(default)
+    assert _reply_bytes(default) < _DRY_RUN_REPLY_BUDGET_BYTES
+    assert isinstance(verbose["calls"], list) and verbose["calls"]
+    assert _reply_bytes(verbose) > _DRY_RUN_REPLY_BUDGET_BYTES
+    assert any(call["call"] == "update_cortical_mapping" for call in verbose["calls"])

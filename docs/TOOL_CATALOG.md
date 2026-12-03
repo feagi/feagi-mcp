@@ -143,10 +143,11 @@ Includes uniqueness stats so identical magnitudes are visible without sampling v
 ### list_area_synapses
 **Category:** Inspection  
 **Purpose:** Realized synapse topology (summary by default)  
-**Signature:** `(cortical_area_id: str, direction="outgoing", view="summary", limit=None, offset=0) -> dict`
+**Signature:** `(cortical_area_id: str, direction="outgoing", view="summary", limit=None, offset=0, source_neuron_id=None, destination_area=None) -> dict`
 
 Use ``view="summary"`` for unique sources/targets, weights, and fan-in/fan-out.
-Use ``view="edges"`` only when a paged edge list is required.
+Use ``view="edges"`` only when a paged edge list is required: without ``limit`` a page is
+58 edges (``direction="both"``: 29 per side) and the reply carries ``next_offset``.
 
 **Status:** Fully functional
 

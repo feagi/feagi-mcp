@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-03
+
+### Changed
+- **Dependencies**: pin `feagi-core==2.6.28` (Python SDK; Brain Visualizer `2.14.7`, `feagi-rust-py-libs==0.0.133`).
+- **get_region_circuit(compact)**: edges are summary rows (`src`, `dst`, `scope`, `synapses`) by default and paged (`limit`, `offset`; reply carries `edge_count`, `returned`, `limit`, `next_offset`; default 100 rows, 40 with rules). Rules appear with `include_rules=True` or when scoped to one `area`. Members are listed on the first page; synapse counts are read for the returned page only. A 30-area region came back as 31 KB, about half of it rule lists; the default reply is now about 12.5 KB.
+- **list_area_synapses(view="edges")**: without `limit` a page is 58 edges (29 per side for `direction="both"`), derived from the 20 KB reply budget and a measured ~275 B per edge row. The reply carries `limit` and `next_offset`. Before, it returned every edge (198 synapses = 54.4 KB).
+
+### Added
+- **list_area_synapses**: `source_neuron_id` and `destination_area` filters (run before the summary or paging; the reply echoes `filters` and `unfiltered_synapse_count`). The summary caps `unique_weights` and `unique_postsynaptic_potentials` (evenly sampled, min and max kept) and reports `unique_weight_count` plus `unique_weights_truncated`. A 56 KB reply came from `view="edges"` with no `limit`, which returns every edge.
+- **build_circuit_from_spec**: per-mapping `reset_weights` (default false, never implied by `replace`) resets a mapping's learned weights after its rules are written and read back; `created.weights` reports `reset` or `kept` for every replaced or flagged mapping.
+- **record_spikes**: `start_at_burst` (absolute burst number of the first recorded burst); a start older than the Fire Ledger window, too far back to read, or never recorded for an area is refused with an error.
+- **build_circuit_from_spec**: a `regions` list plus `links` builds several regions, their ports and phase gates, then the mappings between them, in one call.
+- **schedule_stimulus**: `repeat_bursts` (bounded repeat) and `label`, both stored by FEAGI; a receipt that does not echo them cancels the schedule and errors.
+
+### Fixed
+- **record_spikes** / **get_spike_recording**: the default reply is per-area totals (spike count, active bursts, run-length stats count/min/median/p90/max, and with `modal_summary` the distinct-pattern count plus the top patterns with counts) and a `truncated` flag. `max_runs` caps only the inlined run lists; the stats cover every run. A reply that would pass the 20 KB assistant budget (a 10,000-burst, 7-area recording with `max_runs=500` was 285.5 KB) omits those lists and writes the full runs and patterns to `detail_path`, same as `run_stimulus_protocol`. `csv_path` still receives every spike.
+- **schedule_stimulus**: the reply no longer includes FEAGI's per-entry `applied_potentials` echo (one float per entry; a long `steps_file` crossed the 20 KB assistant budget). Every requested entry potential is still checked. The default reply is counts (`entries`, `scheduled`, `verified`, `mismatched`), the burst range (`start_burst`, `end_burst`), and the first mismatches. `detail=True` writes the per-entry list and every mismatch to `detail_path`. `hold_stimulus` and `stimulate_area_batch` already return a fixed summary, not a per-entry list.
+- **update_cortical_area**: `neuron_burst_engine_active` (the name area records return) is sent as `burst_engine_active`, the field the update API applies. The returned name was forwarded as-is; FEAGI ignored it and answered success. Other neuron parameters are already accepted under the returned name, so this one is mapped the same way. A non-boolean value, or both names with different values, is an error.
+- **build_circuit_from_spec**: a morphology or connectivity parse error no longer aborts before ports are read, so a block that declared ports is not reported as having none. The error names the mapping that failed.
+- **run_stimulus_protocol**: the default reply is a per-step, per-area summary under the 20 KB assistant budget. Per-burst rows are only with `compact=False`, and a reply over the budget is written to `detail_path` instead of being rejected. Stimulus timing is unchanged. The docstring states that posts are wall-clock and points to `schedule_stimulus` plus `record_spikes` for burst-exact trials.
+- **schedule_stimulus**: an entry's own `potential` is now sent (it overrides the call-level `potential`, which stays the default for entries without one) and validated like the call-level value; before, the entry key was silently dropped. FEAGI echoes one `applied_potential` per schedule (the first entry's), so only that value is verified; the docstring and skill say so.
+
+### Changed
+- **hold_stimulus**: one server-side stimulus schedule (repeat every burst for `duration_s` as bursts); returns at once with the integer `hold_id` (the schedule id) and the burst window. `start_delay_s` (0 to 30 s) becomes the entry's `burst_offset`; a receipt whose `start_burst` is earlier than the burst counter plus the delay cancels the schedule and errors. Removed `background` and `verify`; no client-side posting. A receipt that does not echo the end and label (older FEAGI) cancels the schedule and errors.
+- **get_stimulus_hold**: read-only (removed `cancel`); `hold_id` is an int; reports `active`, `finished` or `ended_early`.
+- **cancel_stimulus** / **renew_stimulus**: by id or by label through FEAGI's endpoints. `renew_stimulus(seconds, schedule_id=None, label=None)`.
+
 ## [0.1.15] - 2026-11-27
 
 ### Changed

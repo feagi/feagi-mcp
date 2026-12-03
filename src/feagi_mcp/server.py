@@ -916,11 +916,20 @@ async def run_stimulus_protocol(
     tail_bursts: int = 0,
     mode: str = "force_fire",
     repeat: int = 1,
-    compact: bool = False,
+    compact: bool = True,
     potential: float | None = None,
     steps_file: str | None = None,
 ) -> dict[str, Any]:
     """Present a timed stimulus sequence and record per-burst firing in one call.
+
+    Posts are wall-clock: they land on only some bursts at a high burst rate, and a
+    step's length counts posts rather than bursts. For a burst-exact trial use
+    ``schedule_stimulus`` together with ``record_spikes``.
+
+    The default reply is a summary per step and per area (fire counts, not voxels).
+    Pass ``compact=False`` for per-burst rows. When that reply would exceed the size
+    budget, the rows are written to a file and the reply carries ``detail_path``
+    instead of the rows.
 
     Replaces running a hold (``stimulate_area_batch`` with ``bursts``) and a
     monitor concurrently. On each new burst counter value all of a step's
@@ -943,9 +952,11 @@ async def run_stimulus_protocol(
         repeat: Run the step list this many times in a row (default 1); the tail
             follows the last repeat. ``steps`` in the result then has one row per
             repeated step.
-        compact: Per-step, per-area fire counts instead of per-voxel lines: each
-            ``steps`` row gets ``fires`` (area -> ``firing_bursts``, ``neuron_fires``),
-            ``areas`` keeps only ``firing_bursts``, and ``bursts`` is omitted.
+        compact: Default true. Per-step, per-area fire counts instead of per-voxel
+            lines: each ``steps`` row gets ``fires`` (area -> ``firing_bursts``,
+            ``neuron_fires``), ``areas`` keeps only ``firing_bursts``, and ``bursts``
+            is omitted. ``False`` asks for per-burst rows; a reply over the size
+            budget is written to ``detail_path`` and the rows are left out.
         potential: Membrane potential the forced neurons fire with (finite, > 0). Default None =
             the server's own (100). It is a probe that bypasses threshold and refractory; a
             neuron that already fired naturally in that burst keeps its own potential. Mechanisms
@@ -956,10 +967,11 @@ async def run_stimulus_protocol(
             One value for every stimulus of every step.
 
     Returns:
-        ``steps`` (label, first/last posted burst, bursts posted), ``areas``
-        (firing_bursts and per-voxel ``voxel_counts``), ``bursts`` (only
-        bursts where a recorded area fired: burst, step, areas),
-        ``bursts_missed`` (window bursts no read observed) and ``success``.
+        ``steps`` (label, first/last posted burst, bursts posted, and ``fires``
+        per area), ``areas`` (``firing_bursts``), ``bursts_missed`` and
+        ``success``. With ``compact=False`` and a reply under the size budget,
+        also ``bursts`` and per-voxel ``voxel_counts``. Over the budget, those
+        rows are in the file named by ``detail_path``.
     """
     resolved, err = resolve_steps(steps, steps_file, "steps")
     if err or resolved is None:
@@ -974,61 +986,60 @@ async def hold_stimulus(
     area: str,
     voxels: list[list[int]],
     duration_s: float,
-    start_delay_s: float = 0.0,
-    background: bool = False,
-    verify: bool = True,
     potential: float | None = None,
     label: str | None = None,
+    start_delay_s: float = 0.0,
 ) -> dict[str, Any]:
-    """Hold voxels of one area firing on every burst for ``duration_s`` seconds.
+    """Hold voxels of one area firing every burst for ``duration_s`` seconds; returns at once.
 
-    Posts the stimulus on a wall-clock schedule at twice the burst rate and never reads the
-    burst counter or fire queue per burst, so no burst is skipped at 200 Hz (unlike a
-    ``run_stimulus_protocol`` hold, which also reads the ~100 KB fire queue per burst). With
-    ``verify`` the area's Fire Ledger frames are read back and every burst in
-    ``(first_post_burst, last_post_burst + 1]`` is checked for all held voxels: ``landed``
-    reports checked/landed/missed bursts. The result is under 2 KB. Max 30 s in the
-    foreground (one tool call), 600 s with ``background=True``.
+    Starts one stimulus schedule inside FEAGI's burst loop (first burst delayed by
+    ``start_delay_s``, then every burst for ``duration_s``, both converted to whole bursts at the
+    current burst interval). FEAGI fires every burst of the window and ends the hold itself, so
+    nothing waits in this call and no burst is skipped. Returns ``hold_id`` (the schedule id, an
+    integer), ``start_burst``, ``end_burst`` (the inclusive burst window), ``bursts``,
+    ``start_delay_bursts`` and ``label``. Record or trace beside it with ``record_spikes`` over
+    that window; read the hold with ``get_stimulus_hold(hold_id)``.
+    With no ``start_delay_s`` the hold starts on the next burst. If FEAGI's receipt starts the
+    hold earlier than the delay allows, the schedule is cancelled and the call returns an error.
 
-    ``background=True`` returns at once with a ``hold_id`` and keeps holding, so a trace or
-    ``record_spikes`` can run beside it; read the outcome with ``get_stimulus_hold``. A
-    background hold keeps firing after the caller leaves; ``get_stimulus_hold(cancel=True)``
-    stops it. Give related holds the same ``label`` to cancel them together with
-    ``cancel_stimulus(label=...)`` or extend them together with ``renew_stimulus(label=...)``.
-    ``start_delay_s`` delays the first post (a trace-relative start).
+    Stop it with ``cancel_stimulus(schedule_id=hold_id)`` or, for holds sharing a ``label``,
+    ``cancel_stimulus(label=...)``; extend it with ``renew_stimulus(seconds, schedule_id=...)``
+    or ``renew_stimulus(seconds, label=...)``. If FEAGI's reply does not echo the requested end
+    and label (an older FEAGI), the schedule is cancelled and the call returns an error.
 
     Args:
         area: Area id or name
         voxels: ``[[x, y, z], ...]`` to force-fire every burst
-        duration_s: Hold length in seconds (0 < d <= 30; <= 600 with ``background``)
-        start_delay_s: Seconds to wait before the first post (default 0)
-        background: Return immediately and hold in the background (default False)
-        verify: Read back the ledger and report which bursts landed (default True)
+        duration_s: Hold length in seconds (0 < d <= 600; renew to extend)
         potential: Membrane potential the forced neurons fire with (finite, > 0). Default None =
             the server's own (100). It is a probe that bypasses threshold and refractory; a
             neuron that already fired naturally in that burst keeps its own potential. Mechanisms
             that read firing potential (MP-driven PSP, graded modulator drivers) see this value;
             outputs that read strength clamp or scale it themselves. If FEAGI does not apply it
             (older version) the call returns an error; ``applied_potential`` is returned when
-            reported.
-            One value for every post of the hold.
+            reported. One value for every burst of the hold.
         label: Optional group name (<= 64 characters) for ``cancel_stimulus`` and
-            ``renew_stimulus``; several holds may share one label
+            ``renew_stimulus``; several holds may share one label. Stored by FEAGI.
+        start_delay_s: Seconds to wait before the first burst (>= 0, default 0); use it to
+            start a hold at a trace-relative time
     """
-    return await feagi.hold_stimulus(
-        area, voxels, duration_s, start_delay_s, background, verify, potential, label
-    )
+    return await feagi.hold_stimulus(area, voxels, duration_s, potential, label, start_delay_s)
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def get_stimulus_hold(hold_id: str | None = None, cancel: bool = False) -> dict[str, Any]:
-    """Outcome of a ``hold_stimulus`` hold (state, posts, ``landed`` check), or list holds.
+async def get_stimulus_hold(hold_id: int | None = None) -> dict[str, Any]:
+    """State of a ``hold_stimulus`` hold, or of every hold this server started.
+
+    ``state`` is ``active`` (FEAGI lists the schedule; ``next_burst`` is reported),
+    ``finished`` (its window has passed) or ``ended_early`` (no longer listed before its end:
+    cancelled, or FEAGI cleared its schedules on a genome load or engine stop). Read-only: use
+    ``cancel_stimulus`` and ``renew_stimulus`` to change a hold.
 
     Args:
-        hold_id: Id returned by ``hold_stimulus``; omit to list recent holds
-        cancel: Stop a running hold first (it then reports what it posted)
+        hold_id: Id returned by ``hold_stimulus`` (the schedule id); omit to list the holds
+            this server started
     """
-    return await feagi.get_stimulus_hold(hold_id, cancel)
+    return await feagi.get_stimulus_hold(hold_id)
 
 
 @mcp.tool()
@@ -1038,20 +1049,28 @@ async def schedule_stimulus(
     potential: float | None = None,
     steps_file: str | None = None,
     label: str | None = None,
+    repeat_bursts: int | None = None,
+    detail: bool = False,
 ) -> dict[str, Any]:
     """Force-fire voxels at exact burst offsets, inside the burst loop (no wall-clock jitter).
 
     ``entries`` is ``[{"burst_offset": 0, "stimuli": [{"area_id": <id or name>,
     "coordinates": [[x, y, z], ...]}]}]``. Offset 0 is the next burst; FEAGI turns offsets into
-    absolute burst numbers when it accepts the request, fires all areas of one entry on the same
-    burst, and fires an entry that is already late on the next burst. Returns ``schedule_id``,
-    ``start_burst`` and ``end_burst`` (``end_burst`` is null for a repeating schedule). Stop a
-    schedule with ``cancel_stimulus``; list active ones with ``get_stimulus_schedule``.
+    absolute burst numbers when it accepts the request, fires all areas of one entry on the
+    same burst, and fires an entry that is already late on the next burst. Returns
+    ``schedule_id``, the burst range ``start_burst`` and ``end_burst``, ``repeat_until_burst``
+    and ``label`` (``end_burst`` is null for a repeating schedule without ``repeat_bursts``),
+    plus counts ``entries``, ``scheduled``, ``verified`` and ``mismatched``. The per-entry
+    ``applied_potentials`` list is not included; the first mismatches are. Stop a schedule
+    with ``cancel_stimulus``; list active ones with ``get_stimulus_schedule``. Pass the reply's
+    ``start_burst`` as ``record_spikes`` ``start_at_burst`` to record the trial from its first
+    burst.
     An entry fires once, at its ``burst_offset``; FEAGI's request has no per-entry duration, so a
     ``bursts`` key is rejected. To hold a pattern for N bursts, list one entry per burst
     (offsets k..k+N-1; put them in ``steps_file`` to cost no tokens) or use ``hold_stimulus``.
-    To hold an area on, use one entry at offset 0 with ``repeat_period_bursts=1`` and cancel it
-    with ``cancel_stimulus``.
+    To hold an area on for N bursts, use one entry at offset 0 with ``repeat_period_bursts=1``
+    and ``repeat_bursts=N`` (what ``hold_stimulus`` does); without ``repeat_bursts`` it runs
+    until cancelled.
 
     Args:
         entries: Burst-offset entries (each needs a non-empty ``stimuli`` list)
@@ -1060,7 +1079,7 @@ async def schedule_stimulus(
             ``entries`` or ``steps_file``, not both. Errors name the problem: missing file,
             invalid JSON, not a list, empty list, or an item that is not an object.
         repeat_period_bursts: Optional. Replay the entries at ``offset + k * period`` until
-            cancelled; must be greater than the largest ``burst_offset``
+            cancelled or until the repeat end; must be greater than the largest ``burst_offset``
         potential: Membrane potential the forced neurons fire with (finite, > 0). Default None =
             the server's own (100). It is a probe that bypasses threshold and refractory; a
             neuron that already fired naturally in that burst keeps its own potential. Mechanisms
@@ -1068,57 +1087,82 @@ async def schedule_stimulus(
             outputs that read strength clamp or scale it themselves. If FEAGI does not apply it
             (older version) the call returns an error; ``applied_potential`` is returned when
             reported.
-            Sent once on every schedule entry (one value per entry, none per voxel).
-        label: Optional group name (<= 64 characters). ``cancel_stimulus(label=...)`` then
-            cancels every schedule (and hold) with it. Kept in this MCP server only, so it is
-            lost when the server restarts; use the ``schedule_id`` then.
+            Call-level default for every entry; an entry may carry its own ``potential`` (same
+            rules) that overrides it, so two entries at one ``burst_offset`` can differ (one value
+            per entry, none per voxel). FEAGI echoes ``applied_potential`` (the first entry) and,
+            when that server supports it, ``applied_potentials`` (one value per entry, same order).
+            When the list is present every entry that requested a potential is checked against
+            it; without the list only the first entry is. The reply does not include the list.
+            It reports ``entries``, ``scheduled``, ``verified`` and ``mismatched``, the burst
+            range (``start_burst``, ``end_burst``), and the first mismatches
+            (``MAX_POTENTIAL_MISMATCHES_LISTED`` in ``stimulus_hold``). A mismatch still
+            cancels the schedule.
+        detail: Default false. When true, write the per-entry applied potentials and every
+            mismatch to a JSON file and return ``detail_path`` (same pattern as
+            ``run_stimulus_protocol``). The reply stays the summary either way. No file is
+            written unless this is true.
+        label: Optional group name (<= 64 characters), stored by FEAGI with the schedule.
+            ``cancel_stimulus(label=...)`` and ``renew_stimulus(..., label=...)`` act on every
+            schedule with it.
+        repeat_bursts: Optional, needs ``repeat_period_bursts``. End the repeat after this many
+            bursts counted from the first entry's burst (FEAGI enforces the end). If FEAGI does
+            not echo it (older version) the schedule is cancelled and the call returns an error.
     """
     resolved, err = resolve_steps(entries, steps_file, "entries")
     if err or resolved is None:
         return {"success": False, "error": err}
-    return await feagi.schedule_stimulus(resolved, repeat_period_bursts, potential, label)
+    return await feagi.schedule_stimulus(
+        resolved, repeat_period_bursts, potential, label, repeat_bursts, detail
+    )
 
 
 @mcp.tool()
 async def cancel_stimulus(
     schedule_id: int | None = None, label: str | None = None
 ) -> dict[str, Any]:
-    """Cancel one ``schedule_stimulus`` schedule, or a whole labelled group of stimuli.
+    """Cancel one schedule or hold by id, or every schedule and hold with a label.
 
-    Give exactly one argument. ``schedule_id`` cancels the entries of that schedule that have
-    not fired yet. ``label`` cancels every running ``hold_stimulus`` hold and every
-    ``schedule_stimulus`` schedule that was started with that label (a schedule that already
-    finished is listed as ``schedules_already_finished``). The label-to-schedule map lives in
-    this MCP server, so schedule labels are forgotten when it restarts.
+    Give exactly one argument. ``schedule_id`` (a ``schedule_stimulus`` schedule id or a
+    ``hold_stimulus`` ``hold_id``) cancels the entries that have not fired yet; it answers 404
+    once the schedule has finished. ``label`` cancels every active schedule and hold started
+    with that label and returns ``cancelled`` (the ids; an empty list when none had the label).
+    FEAGI stores labels, so they survive a restart of this server.
 
     Args:
-        schedule_id: Id returned by ``schedule_stimulus`` (404 once the schedule has finished)
+        schedule_id: Id returned by ``schedule_stimulus`` or ``hold_stimulus``
         label: Group name given to ``hold_stimulus`` / ``schedule_stimulus``
     """
     return await feagi.cancel_stimulus(schedule_id, label)
 
 
 @mcp.tool()
-async def renew_stimulus(label: str, seconds: float) -> dict[str, Any]:
-    """Make every running ``hold_stimulus`` hold with ``label`` last ``seconds`` more from now.
+async def renew_stimulus(
+    seconds: float, schedule_id: int | None = None, label: str | None = None
+) -> dict[str, Any]:
+    """Make a bounded hold or schedule (by id, or all with a ``label``) end ``seconds`` from now.
 
-    Use it to keep a set of background holds alive without restarting each one. A hold that
-    has already finished or been cancelled is listed under ``skipped`` (start a new hold).
-    Applies to holds only: a repeating schedule has no end to extend.
+    Use it to keep holds alive without restarting them. ``seconds`` becomes whole bursts at the
+    current burst interval and FEAGI moves each repeat end to the current burst plus that. The
+    reply lists one result per matching schedule: ``renewed`` with the new ``repeat_until_burst``
+    or an ``error`` (for example a schedule with no repeat end, which runs until cancelled and
+    has nothing to extend). An id or label that matches no active schedule is an error (404).
+    Give exactly one of ``schedule_id`` or ``label``.
 
     Args:
-        label: Group name given to ``hold_stimulus``
-        seconds: New remaining length of each hold, in (0, 600]
+        seconds: New remaining length from now, in (0, 600]
+        schedule_id: ``hold_id`` or ``schedule_id`` of one schedule
+        label: Group name given to ``hold_stimulus`` / ``schedule_stimulus``
     """
-    return await feagi.renew_stimulus(label, seconds)
+    return await feagi.renew_stimulus(seconds, schedule_id, label)
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_stimulus_schedule() -> dict[str, Any]:
-    """Active ``schedule_stimulus`` schedules: ids, burst range, remaining entries, next burst.
+    """Active ``schedule_stimulus`` and ``hold_stimulus`` schedules: ids, bursts, label, next burst.
 
-    A repeating schedule has ``end_burst`` null and ``repeat: {period_bursts}``; it stays listed
-    until ``cancel_stimulus``.
+    A repeating schedule has ``repeat: {period_bursts}``; ``end_burst`` and
+    ``repeat_until_burst`` are null unless it has a repeat end, and it stays listed until
+    ``cancel_stimulus`` or its end.
     """
     return await feagi.get_stimulus_schedule()
 
@@ -1131,61 +1175,78 @@ async def record_spikes(
     max_runs: int = 20,
     background: bool = False,
     modal_summary: bool = False,
+    start_at_burst: int | None = None,
 ) -> dict[str, Any]:
-    """Burst-exact firing of up to 64 areas over the next ``bursts`` bursts.
+    """Burst-exact firing of up to 64 areas. Full runs go to ``detail_path`` past 20 KB.
 
     Reads FEAGI's Fire Ledger (``/v1/burst_engine/fire_history``): one frame per burst per
     area, silent bursts included, so no burst is sampled away (``monitor_activity`` and
     ``get_fire_queue_detailed`` see about one burst in five). The areas are subscribed for
-    the recording and released after it. Starts now and returns when ``bursts`` bursts have
-    passed (max 20000); start a ``hold_stimulus(background=True)`` first to drive the areas.
+    the recording and released after it. Starts now (or at ``start_at_burst``) and returns
+    when ``bursts`` bursts have passed (max 20000); start a ``hold_stimulus`` first to drive
+    the areas.
 
     A call waits ``bursts`` x the burst interval. One that would wait longer than about 50 s
     is refused (MCP clients cut long tool calls): pass ``background=True`` to get a
     ``recording_id`` at once and read the same summary with ``get_spike_recording`` once the
     window has passed.
 
-    Returns a compact summary, never rows: per area ``fired_bursts``, ``fire_fraction``,
-    ``total_spikes`` (memory neurons included), ``memory_spikes`` and ``top_memory_neurons``
-    (dynamic memory neurons have no voxel, so they never appear in ``top_voxels``),
-    ``fire_kind_counts`` (spikes per fire kind name, e.g. ``stdp_eligible`` and
-    ``episodic_memory``; the kind is stored per fired neuron in the Fire Ledger, so it is
-    exact for every recorded area), ``first_fire_burst``/
-    ``last_fire_burst``, fire ``runs`` (capped) and the ``top_voxels``; plus
-    ``first_burst``, ``last_burst``, ``bursts_observed`` and ``gaps``
-    (bursts with no ledger frame). Pass ``csv_path`` to write every spike as
-    ``burst,area_id,area_name,x,y,z,memory_neuron_id,fire_kind,fire_kind_name`` (``fire_kind``
-    is the raw value, ``fire_kind_name`` its name).
+    Returns per-area totals, never the spike rows: ``total_spikes``, ``fired_bursts`` (active
+    bursts), ``fire_fraction``, ``memory_spikes``, ``fire_kind_counts`` (spikes per fire kind
+    name; the kind is stored per fired neuron, so it is exact), ``first_fire_burst`` /
+    ``last_fire_burst``, ``run_lengths`` (count, min, median, p90, max of every fire run),
+    and ``top_voxels``. ``max_runs`` caps the inlined ``runs`` list only (default 20;
+    ``runs_truncated`` when more exist; ``run_count`` and ``run_lengths`` always cover every
+    run). The window adds ``first_burst``, ``last_burst``, ``bursts_observed`` and ``gaps``
+    (bursts with no ledger frame, listed up to a cap). Pass ``csv_path`` to write every spike
+    as ``burst,area_id,area_name,x,y,z,memory_neuron_id,fire_kind,fire_kind_name``.
 
-    ``modal_summary=True`` adds ``modal_pattern`` to each area: a pattern is the set of voxels
-    that fired in one burst. It reports ``distinct_patterns``, ``modal`` (the most common
-    pattern: its voxels, ``bursts``, ``share_of_fired``, ``share_of_observed``, first/last
-    burst), ``empty_bursts`` and the ``empty_runs`` (runs of consecutive silent bursts, with
-    ``empty_run_count`` and ``longest_empty_run``). Memory neurons have no voxel and are not
-    part of a pattern. ``gaps`` still means bursts with no ledger frame.
+    A reply that would exceed the 20 KB assistant budget, including the
+    ``get_spike_recording`` wrapper, omits the run lists, sets ``truncated``, and writes the
+    full runs and patterns to ``detail_path`` (same pattern as ``run_stimulus_protocol``).
+    Stats in the reply are unchanged.
+
+    ``modal_summary=True`` adds ``modal_pattern``: ``distinct_patterns``, ``top_patterns`` (the
+    most common patterns with counts, not every voxel list), ``modal`` (the single most common
+    pattern), ``empty_bursts``, and ``empty_run_lengths`` (count, min, median, p90, max).
+    ``empty_runs`` is inlined up to ``max_runs``. Memory neurons have no voxel and are not part
+    of a pattern. The full pattern list is in ``detail_path`` when ``truncated`` is set.
 
     Args:
         areas: Area ids, names or region ids (1-64 after region expansion)
         bursts: Bursts to record (1-20000, default 200)
         csv_path: Optional CSV file for the spike rows
-        max_runs: Fire runs listed per area (default 20; ``runs_truncated`` says if more exist;
-            ``run_count`` is always the full count)
+        max_runs: Fire-run intervals inlined per area (default 20). Bounds the reply list,
+            not the stats or the detail file. ``runs_truncated`` says if more exist;
+            ``run_count`` and ``run_lengths`` are always the full population
         background: Return a ``recording_id`` at once and record in the background
             (default False)
         modal_summary: Add the per-area modal firing pattern summary (default False)
+        start_at_burst: Absolute burst number of the first burst to record (default: the burst
+            after the call). Pass a ``schedule_stimulus`` receipt's ``start_burst`` to cover a
+            scheduled trial from its first burst. The window is ``start_at_burst`` to
+            ``start_at_burst + bursts - 1``. A future start waits for it; a start at or before
+            the current burst is read from the Fire Ledger and **refused with an error** when
+            that burst is older than the ledger window, too far back to read, or was never
+            recorded for an area (an area is only recorded from its subscription)
     """
-    return await feagi.record_spikes(areas, bursts, csv_path, max_runs, background, modal_summary)
+    return await feagi.record_spikes(
+        areas, bursts, csv_path, max_runs, background, modal_summary, start_at_burst
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_spike_recording(
     recording_id: str | None = None, cancel: bool = False
 ) -> dict[str, Any]:
-    """State of a ``record_spikes(background=True)`` recording, or the list of recordings.
+    """State of a background ``record_spikes`` recording. A finished result is that compact summary.
 
     ``state`` is running, done, cancelled or failed. Once finished, ``result`` holds the same
-    summary a foreground ``record_spikes`` returns. ``cancel=True`` ends a running recording
-    early: ``result`` then covers the bursts recorded so far (``cancelled`` true).
+    summary a foreground ``record_spikes`` returns: per-area totals and run-length stats.
+    ``max_runs`` bounds inlined run lists. When that summary would exceed the 20 KB assistant
+    budget, ``result.truncated`` is true and ``result.detail_path`` is the file of full runs
+    and patterns. ``cancel=True`` ends a running recording early: ``result`` then covers the
+    bursts recorded so far (``cancelled`` true).
 
     Args:
         recording_id: Id returned by ``record_spikes``; omit to list recent recordings
@@ -1247,8 +1308,10 @@ async def analyze_run(
 
 
 @mcp.tool()
-async def build_circuit_from_spec(spec_json: str, dry_run: bool = True) -> dict[str, Any]:
-    """Create a region, its areas, morphologies and mappings from one JSON spec.
+async def build_circuit_from_spec(
+    spec_json: str, dry_run: bool = True, include_calls: bool = False
+) -> dict[str, Any]:
+    """Create a region, or several via regions and links, from one JSON spec.
 
     Spec keys: ``region`` ({title, coordinates_2d, coordinates_3d, parent_region_id?} or
     {region_id}), ``areas`` ([{name, dimensions, position?, properties?, psp_uniform?}]),
@@ -1276,6 +1339,15 @@ async def build_circuit_from_spec(spec_json: str, dry_run: bool = True) -> dict[
     existing area keeps the rules already on that edge and appends the spec's rules, so running
     the same spec twice doubles the rule. Set ``replace: true`` to send only the spec's rules
     (as ``update_cortical_mapping`` does), or list the edge under ``delete`` first.
+
+    ``reset_weights`` (per mapping, default false, never implied by ``replace``): FEAGI keeps the
+    learned weight of a neuron pair that already exists, so a replaced mapping normally keeps its
+    learned weights. With ``reset_weights: true`` the run writes the mapping's rules, reads them
+    back (rule count must match), then runs the ``reset_mapping_weights`` path for that mapping
+    (before any ``frozen`` step); a failed read-back or reset stops the run at that step. The
+    reply's ``created.weights`` lists, for every mapping that is replaced or flagged,
+    ``{src, dst, weights: "reset"|"kept"}`` (a mapping reset by the recreate path on an older FEAGI
+    reports what that path measured).
 
     ``psp_uniform`` (per area) sets ``neuron_psp_uniform_distribution``. Areas keep FEAGI's
     default (off: PSP is split over fan-out); the result warns when an area with two or more
@@ -1306,21 +1378,35 @@ async def build_circuit_from_spec(spec_json: str, dry_run: bool = True) -> dict[
     ({area name: {kind?, signed?, frame?, positioning?}}, declared ports only) sets author
     entries in the same update; see ``set_port_encoding``.
 
+    Several regions in one call: ``regions`` is a list of specs (each with the keys above) and
+    ``links`` are the mappings between them (one end may be an existing area). Area names are
+    unique across the regions. The run creates every region, then the links. A link into an
+    output-only port, or out of an input-only port, fails the dry run with the same 409 rule.
+    Do not combine ``regions`` with a top-level ``region``. On failure, regions this call
+    created are removed, newest first.
+
     Also: ``delete`` ([{src, dst}]: remove those mappings before the new ones are written) and
     ``edit_areas`` ([{name, properties}] on live areas of ``region.region_id``, which must be an
     existing region; add areas to it with ordinary ``areas`` entries that carry a ``position``).
 
-    ``dry_run`` (default) validates and returns the full ``calls`` list, ``sizing`` numbers and
-    ``external`` area names it would resolve, without any request. A real run (``dry_run=false``)
-    aborts before any create on a name conflict, stops at the first failure (no rollback: take
-    ``snapshot_genome`` first) and returns ``created`` ids plus a ``verification`` read (areas
-    found, rules and synapse count per mapping, mappings with zero synapses).
+    ``dry_run`` (default) validates and returns ``errors`` and ``warnings`` in full, ``counts``
+    (areas, mappings, modulators, and ``calls_by_kind``), ``placement_problems`` (anchors inside
+    the origin exclusion or closer than the label spacing), plus ``sizing`` numbers and
+    ``external`` area names. The planned ``calls`` list is omitted unless ``include_calls`` is
+    true. No create request is made. A real run (``dry_run=false``) is unchanged by
+    ``include_calls``: it aborts before any create on a name conflict, stops at the first
+    failure and rolls back (new areas and regions deleted, mappings between existing areas
+    restored) and returns ``created`` ids plus a ``verification`` read (areas found, rules and
+    synapse count per mapping, mappings with zero synapses).
 
     Args:
         spec_json: The spec as a JSON string
-        dry_run: Only validate and list the calls (default True)
+        dry_run: Only validate and summarize the plan (default True)
+        include_calls: With a dry run, include the planned call list (default False)
     """
-    return await feagi.build_circuit_from_spec(spec_json, dry_run)
+    return await feagi.build_circuit_from_spec(
+        spec_json, dry_run=dry_run, include_calls=include_calls
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1757,7 +1843,7 @@ async def scale_morphology_rows(
 
 @mcp.tool(annotations=READ_ONLY)
 async def list_modulator_types() -> dict[str, Any]:
-    """List the fixed modulator types."""
+    """List the fixed modulator types, including ``memory.forget``."""
     return await feagi.list_modulator_types()
 
 
@@ -1778,11 +1864,12 @@ async def create_modulator(modulator_id: str, definition: dict[str, Any]) -> dic
     """Create a modulator instance and its 1x1x1 driver area, or adopt an existing area.
 
     ``definition`` fields: ``type`` (see ``list_modulator_types``; includes
-    ``memory.formation`` and ``memory.freeze``, subscribed on memory areas: formation at
-    -100% stops new memory neurons forming, freeze at magnitude > 0 snapshots the area and
-    its learning), ``magnitude_percent`` (>= -100),
-    ``effect_duration_bursts`` (>= 1), ``rest_bursts``, ``graded``,
-    and ``full_scale_potential`` when graded. Optional ``driver_cortical_id`` adopts that
+    ``memory.formation``, ``memory.freeze``, ``memory.capture`` and ``memory.forget``,
+    subscribed on memory areas), ``magnitude_percent`` (>= -100; 1..100 for capture and
+    forget; freeze must be > 0), ``effect_duration_bursts`` (>= 1), ``rest_bursts``,
+    ``graded``, and ``full_scale_potential`` when graded. ``memory.forget`` also accepts
+    optional ``recency_window_bursts`` (integer >= 1). Omit it and the window is the
+    subscribed area's initial lifespan, in bursts. Optional ``driver_cortical_id`` adopts that
     existing area as the driver instead of creating one: it keeps its own timing, so
     ``effect_duration_bursts`` must be 1 and ``rest_bursts`` 0, one modulator per area,
     and deleting the modulator leaves the area. Deleting the area drops the modulator.
@@ -1792,7 +1879,11 @@ async def create_modulator(modulator_id: str, definition: dict[str, Any]) -> dic
 
 @mcp.tool()
 async def update_modulator(modulator_id: str, definition: dict[str, Any]) -> dict[str, Any]:
-    """Update a modulator instance. Type changes are rejected while subscribers exist."""
+    """Update a modulator instance. Type changes are rejected while subscribers exist.
+
+    Same ``definition`` fields as ``create_modulator``, including optional
+    ``recency_window_bursts`` on ``memory.forget``.
+    """
     return await feagi.update_modulator(modulator_id, definition)
 
 
@@ -1819,7 +1910,9 @@ async def delete_modulator(modulator_id: str, force: bool = False) -> dict[str, 
 @mcp.tool()
 async def set_area_modulators(cortical_id: str, modulator_ids: list[str]) -> dict[str, Any]:
     """Replace the area-level modulator subscriptions (``neuro.*`` kinds, and
-    ``memory.formation`` and ``memory.freeze`` on memory areas) on a cortical area."""
+    ``memory.formation``, ``memory.freeze``, ``memory.capture`` and ``memory.forget``
+    on memory areas) on a cortical area. Ids only; ``recency_window_bursts`` is set on
+    the instance with ``create_modulator`` or ``update_modulator``."""
     return await feagi.update_cortical_area(cortical_id, {"modulators": modulator_ids})
 
 
@@ -2742,6 +2835,10 @@ async def update_cortical_area(cortical_id: str, updates: dict[str, Any]) -> dic
     ``neuron_excitability`` is a fraction in 0..=1 (the share of bursts a neuron above
     threshold fires; 1 = always). Percent values such as 25 are rejected; pass 0.25.
 
+    ``neuron_burst_engine_active`` (the name area records return) is sent as
+    ``burst_engine_active``, the field the update API applies. Other neuron parameters
+    are applied under the returned name. A non-boolean value is rejected.
+
     Args:
         cortical_id: Cortical area ID to update
         updates: Dictionary of property updates
@@ -3315,6 +3412,10 @@ async def get_region_circuit(
     include_child_regions: bool = True,
     compact: bool = False,
     synapse_counts: bool = True,
+    include_rules: bool = False,
+    area: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """One brain region as a circuit: members, boundary inputs/outputs, and edges.
 
@@ -3326,16 +3427,37 @@ async def get_region_circuit(
     direct member areas only. ``port_encoding`` echoes each designated port's kind, signed,
     frame, positioning and source (not in ``compact``). ``isolated_area_ids`` have no mappings.
 
-    ``compact=True`` returns names instead of ids: members (name, dimensions) and edges
-    (src, dst, scope, rules, synapse count) only, without roles or boundary lists.
+    ``compact=True`` returns names instead of ids, without roles or boundary lists: members
+    (name, dimensions; first page only) and **paged edge summary rows** ``{src, dst, scope,
+    synapses}``. Mapping rules are left out by default (they were about half of a 30-area
+    reply); pass ``include_rules=True``, or scope the view to one ``area`` (only the edges
+    touching it, each with its ``rules``), to get them. The reply carries ``edge_count``
+    (total after scoping), ``returned``, ``offset``, ``limit`` (page size applied) and
+    ``next_offset`` (None on the last page); call again with ``offset=next_offset`` for the
+    next page. The default page is 100 summary edges or 40 edges with rules, sized to keep a
+    page under the 20 KB reply budget; ``limit`` overrides it. Synapse counts are read for
+    the returned page only.
 
     Args:
         region_id: Brain region id (UUID from ``get_brain_regions``).
         include_child_regions: Include areas of nested regions (default True).
-        compact: Names, dimensions, rules and synapse counts only (default False).
+        compact: Names, dimensions and paged edge summaries (default False).
         synapse_counts: With compact, include per-edge synapse counts (default True).
+        include_rules: With compact, add each edge's rule list (default False).
+        area: With compact, only edges touching this area (name or id), with rules.
+        limit: With compact, edges per page (default: see above).
+        offset: With compact, index of the first edge to return (default 0).
     """
-    return await feagi.get_region_circuit(region_id, include_child_regions, compact, synapse_counts)
+    return await feagi.get_region_circuit(
+        region_id,
+        include_child_regions,
+        compact,
+        synapse_counts,
+        include_rules,
+        area,
+        limit,
+        offset,
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -4241,6 +4363,8 @@ async def list_area_synapses(
     view: str = "summary",
     limit: int | None = None,
     offset: int = 0,
+    source_neuron_id: int | None = None,
+    destination_area: str | None = None,
 ) -> dict[str, Any]:
     """Realized synapse topology for a cortical area (not morphology rules only).
 
@@ -4253,6 +4377,20 @@ async def list_area_synapses(
     **``view`` (default ``summary``):** unique source/target counts, unique
     weights/PSP, and fan-in/fan-out. Use ``view="edges"`` only when a paged
     edge list is required (``limit`` / ``offset``).
+
+    The summary lists a capped number of distinct weights and PSPs
+    (evenly sampled, min and max kept); ``unique_weight_count`` and ``unique_weights_truncated``
+    give the exact count. **``view="edges"`` is paged**: without ``limit`` a page is 58 edges
+    (``direction="both"``: 29 per side). Derivation: a raw edge row measured about 275 B (198
+    synapses = 54.4 KB) and edges get 80% of the 20 KB reply budget, floor(0.8 * 20000 / 275)
+    = 58. The reply carries ``synapse_count`` (total after filters), ``returned``, ``offset``,
+    ``limit``, ``truncated`` and ``next_offset`` (None on the last page); pass
+    ``offset=next_offset`` for the next page, or narrow with a filter.
+
+    **Filters** (run before the summary and the paging; the reply echoes ``filters`` and
+    ``unfiltered_synapse_count``): ``source_neuron_id`` keeps edges from that neuron (a memory
+    neuron id for a memory area); ``destination_area`` (name or id, ``direction="outgoing"``
+    only) keeps edges whose target neuron belongs to that area.
 
     ``direction=both`` returns one dict with ``outgoing`` and ``incoming`` keys.
 
@@ -4268,6 +4406,8 @@ async def list_area_synapses(
         view=view,
         limit=limit,
         offset=offset,
+        source_neuron_id=source_neuron_id,
+        destination_area=destination_area,
     )
 
 

@@ -49,7 +49,7 @@ Part 1 of 2. Other parts: [tool-index-2.md](tool-index-2.md).
 - `get_region_io_blockers()`: Which mappings block designating an area as an input or output of its brain region.
 - `set_port_encoding()`: Set or clear the author encoding of a designated port of a brain region.
 - `create_brain_region()`: Create a brain region (connectome hierarchy node; Brain Visualizer regional group).
-- `build_circuit_from_spec()`: Create a region, its areas, morphologies and mappings from one JSON spec.
+- `build_circuit_from_spec()`: Create a region, or several via regions and links, from one JSON spec.
 - `validate_brain_region_hierarchy()`: Validate FEAGI brain-region hierarchy invariants used by Brain Visualizer.
 
 ## Cortical areas: find and inspect

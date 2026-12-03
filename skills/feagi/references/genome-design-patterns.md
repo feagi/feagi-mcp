@@ -12,7 +12,7 @@ N = positions (W x H), D = depth; cost model in [genome-design-budget.md](genome
 
 - Sensing: Value plane; Thermometer bins; Two-area one-hot; Pooling
 - Features: Center-surround; Oriented pairs; Opponent channels
-- Decisions: AND/OR gate; Onset pulse; Port; Ring CPG; Winner-take-all race; Pooled inhibition
+- Decisions: AND/OR gate; Onset pulse; Port; Ring CPG; Winner-take-all race; Pooled inhibition; Local maxima
 - Safety: Safety veto
 - Output: Servo rest and offset; Value passthrough to an OPU
 
@@ -99,6 +99,13 @@ N = positions (W x H), D = depth; cost model in [genome-design-budget.md](genome
 - **Rules:** each `Class_k` to one pool area (+1), pool back to every `Class_k` (-1), one burst delayed.
 - **Synapses:** 2 x N x D, against N x D x (D - 1) pairwise. **Pitfall:** the pool's inhibition is subject to the same clipping as the race (it cannot reduce accumulated charge), so use the same loser-stopping options and the same winner check.
 - **Verify:** `run_stimulus_protocol()` with two inputs one PSC apart.
+
+### Local maxima
+- **Tag:** measured once (all seven probe cases passed in one build; derive your own thresholds). **When:** strict peaks on a 1D feature line (spectrum bands or any axis), any body.
+- **Rules:** relative code: own `block_to_block` +1 minus a 1-voxel pooled mean at -1, PSC 1/N; slower delay on the own path so the mean arrives first, on the judged burst. Left and Right: `block_to_block` +1 and a one-voxel-shift vector at -1, threshold a small positive. Peak is the AND of L and R (threshold 1.5 x PSP, `mp_driven_psp` off, L and R `psp_uniform` on). Optional crowding veto: a pool fires when at least k peaks and inhibits the output. Accumulation off and leak 1, so each burst is fresh.
+- **Synapses:** about 3N relative, 4N Left/Right, 2N AND, plus 2N for the veto. Pattern-set size grows as the sum of combinations; size memory capacity from it.
+- **Pitfall:** equal neighbors give no peak. True top-k is not deterministic in FEAGI; use local maxima plus the veto. Treat a missing edge neighbor as zero (the shift does not wrap). The line must deliver potential (`mp_driven_psp` on) or the mean is a spike count.
+- **Verify:** `schedule_stimulus()` then `record_spikes()`. Probe cases: one peak fires that voxel; two separated peaks both fire; an equal adjacent pair and a plateau fire none; crowding at or above k is vetoed; an edge peak fires against a zero missing side; silence fires none.
 
 ## Safety
 

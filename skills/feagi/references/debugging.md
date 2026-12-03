@@ -28,13 +28,8 @@ For manual tests:
   potential the forced neurons fire with (default is the server's); mechanisms that read firing
   potential see it, and outputs that read strength clamp or scale it. A FEAGI too old to apply
   it makes the call error rather than fire at the default.
-- To present several areas together (sample + label, two inputs of a gate), or a timed
-  sequence with rests, use `run_stimulus_protocol(steps, record_areas)`: one request per burst
-  carries all stimuli. It also reads the fire queue every burst, so at 200 Hz it skips about a
-  fifth of the bursts and returns a large payload (it records from the sampled fire queue, so
-it sees one burst in five too). Stimulus and record areas may be names or ids; an unknown name or
-a stimulus that matches no voxel is an error; for a long hold or per-burst data use
-  `hold_stimulus()` and `record_spikes()` below. Run one protocol call at a time.
+- To present several areas together (sample + label, two inputs of a gate) for a few seconds, use `run_stimulus_protocol(steps, record_areas)`: one request per post carries all stimuli. Its posts are wall-clock, not burst-exact: at high burst rates they land on only some bursts (measured once at 200 Hz: about one burst in three), a step's length counts posts rather than bursts, and a call stops at its wall-clock timeout. The default reply is per-step, per-area counts; `compact=False` asks for per-burst rows, written to `detail_path` when that reply would be too large. Stimulus and record areas may be names or ids; an unknown name or a stimulus that matches no voxel is an error. Run one protocol call at a time.
+- For timed trials (exact burst lengths, many trials, or longer than a few seconds) use `schedule_stimulus(steps_file=..., repeat_period_bursts=..., label=...)`: it fires inside the burst loop on exact bursts, with one call for the whole trial set, and pair it with `record_spikes()` for per-burst data ([embodiment-burst-measuring.md](embodiment-burst-measuring.md)). For a long hold use `hold_stimulus()`. `potential=` is the call-level default for every entry; an entry may carry its own `potential` that overrides it. When FEAGI echoes `applied_potentials`, every entry that requested a potential is checked against it. The reply is a summary: counts (`entries`, `scheduled`, `verified`, `mismatched`), the burst range (`start_burst`, `end_burst`), and the first mismatches. It does not include the per-entry list. `detail=True` writes that list to `detail_path`.
 - `monitor_activity(area_id, duration_ms)` or `monitor_activity_batch(area_ids, ...)` then
   shows counts and rates.
 
@@ -51,9 +46,10 @@ The burst engine must be running for anything to propagate: check
 | What motors received last burst | `get_motor_snapshot_last(cortical_id=...)` |
 | Burst rate, counter, run state | `get_burst_engine_config()`, `get_burst_counter()`, `get_burst_engine_status()` |
 | System-wide counters | `get_runtime_metrics()`, `health_check()` |
-| Every burst of up to 64 areas, summarized (fire fraction, runs, gaps) | `record_spikes()` |
-| A stimulus held on every burst, with a landing check | `hold_stimulus()` |
-| Per-burst firing during a short stimulus sequence | `run_stimulus_protocol()` |
+| Every burst of up to 64 areas, totals (runs in `detail_path` if large) | `record_spikes()` |
+| A stimulus held on every burst for a set time (returns at once) | `hold_stimulus()` |
+| Firing summary of a short stimulus sequence (wall-clock posts; per-burst rows on request) | `run_stimulus_protocol()` |
+| Burst-exact timed trials, many trials or long runs | `schedule_stimulus()` + `record_spikes()` |
 
 `get_fire_queue_detailed()` returns `timestep` (the burst the sample belongs to) and
 `current_burst`. `monitor_activity()` polls about every 50 ms, counts each burst once and
@@ -75,43 +71,44 @@ so before you do it.
 ## Record every burst and hold a stimulus
 
 `record_spikes(areas, bursts=200, csv_path=None)` reads FEAGI's Fire Ledger
-(`/v1/burst_engine/fire_history`): one frame per burst per area, silent bursts included. It
-returns a summary, never rows: per area `fire_fraction`, `fired_bursts`, `first_fire_burst` /
-`last_fire_burst`, fire `runs` (the first 20 per area; `max_runs` raises the limit, `run_count` is
-the full count, `runs_truncated` says if more exist), `top_voxels`, and for the window `gaps` (bursts with no frame;
-`success` is false if any). Rows go to `csv_path` as `burst,area_id,area_name,x,y,z,
-memory_neuron_id`. Up to 64 areas and 20000 bursts. A plain call waits `bursts` × the burst
-interval, and one that would wait longer than about 50 s is refused, because MCP clients cut
-long tool calls. For a longer window pass `background=True`: it returns a `recording_id` at
-once, and `get_spike_recording(recording_id)` returns the same summary under `result` once
-`state` is `done` (`cancel=True` ends it early with what was recorded). Drive the areas
-with `hold_stimulus(background=True)`.
+(`/v1/burst_engine/fire_history`): one frame per burst per area, silent bursts included. The
+reply is per-area totals, never rows: `total_spikes`, active bursts (`fired_bursts`),
+`fire_fraction`, `run_lengths` (count, min, median, p90, max of every fire run), and
+`top_voxels`. `max_runs` (default 20) caps inlined run intervals only; the stats cover every
+run. Over 20 KB the lists are omitted, `truncated` is set, and full runs and patterns go to
+`detail_path` (same as `run_stimulus_protocol`). Spikes go to `csv_path`. Up to 64 areas and
+20000 bursts. A call longer than about 50 s is refused; use `background=True` and
+`get_spike_recording(recording_id)` for the same summary once `state` is `done`
+(`cancel=True` returns what was recorded).
 
-`hold_stimulus(area, voxels, duration_s, background=False)` posts the stimulus on a wall-clock
-schedule (twice per burst; the pending queue dedupes) and reads nothing per burst. With
-`verify` (default) it reads the area's ledger afterwards and reports `landed`: of the bursts in
-`(first_post_burst, last_post_burst + 1]`, how many fired every held voxel, which did not, and
-which have no ledger frame. A hold is only trusted with that line: `landed == checked`.
-A foreground hold lasts at most 30 s (one tool call), a background hold at most 600 s.
-`background=True` returns a `hold_id` and keeps holding while you trace or record; read the
-outcome with `get_stimulus_hold(hold_id)`, and stop it early with
-`get_stimulus_hold(hold_id, cancel=true)`. For pulses on exact bursts use
-`schedule_stimulus(entries=[{burst_offset, stimuli}])` (`cancel_stimulus(schedule_id)` stops it,
-`get_stimulus_schedule()` lists active ones). Give holds (and schedules) of one set a common
-`label`: `cancel_stimulus(label=...)` stops them all and `renew_stimulus(label=..., seconds=...)`
-extends every running hold of the label. `record_spikes(modal_summary=True)` adds per area the
-modal firing pattern (voxel set per burst), its share, distinct pattern count and empty-burst
-runs. Summarize a recorded CSV with `analyze_run`.
+`hold_stimulus(area, voxels, duration_s, start_delay_s=0)` starts one stimulus schedule inside FEAGI's burst loop
+and returns at once with `hold_id` (the integer schedule id), the inclusive burst window
+`start_burst`..`end_burst`, `bursts` and `label`. FEAGI fires the voxels on every burst of the
+window and ends the hold itself; nothing runs in the MCP server, so a trace or `record_spikes`
+can run beside it. The hold starts on the next burst, or `start_delay_s` seconds later (>= 0, rounded up to
+whole bursts; `start_delay_bursts` in the reply); a receipt that starts it earlier than the
+delay allows cancels it and errors. Trust it by reading the firing over `start_burst`..`end_burst` with `record_spikes`. `get_stimulus_hold(hold_id)` is
+read-only: `active`, `finished` or `ended_early` (cancelled, or FEAGI cleared its schedules on a
+genome load or engine stop). If FEAGI does not echo the requested end and label (an older build),
+the schedule is cancelled and the call errors. A hold lasts at most 600 s per call; extend it with
+`renew_stimulus(seconds, schedule_id=hold_id)`. Stop it with `cancel_stimulus(schedule_id=hold_id)`.
+For pulses on exact bursts use `schedule_stimulus(entries=[{burst_offset, stimuli}])`
+(`repeat_period_bursts` repeats them, `repeat_bursts` bounds the repeat, `get_stimulus_schedule()`
+lists active ones). Give holds and schedules of one set a common `label` (FEAGI stores it):
+`cancel_stimulus(label=...)` stops them all and `renew_stimulus(seconds, label=...)` extends the
+bounded ones. `record_spikes(modal_summary=True)` adds `distinct_patterns`, the top patterns
+with counts, and empty-run length stats. Full pattern lists are in `detail_path` when
+`truncated` is set. Summarize a recorded CSV with `analyze_run`.
 
 Recipe, a held stimulus and its response in one window:
 
-1. `hold_stimulus(area, voxels, duration_s=10, start_delay_s=1, background=True)`.
+1. `hold_stimulus(area, voxels, duration_s=10, start_delay_s=1)`.
 2. `record_spikes([stimulated_area, response_areas...], bursts=<covers 12 s>)` in the same turn.
 3. Read `fire_fraction` and `first_fire_burst` of the response areas against the hold's
-   `first_post_burst`; then `get_stimulus_hold(hold_id)` for the `landed` check.
+   `start_burst`; the stimulated area's own `fire_fraction` over the window shows the hold landed.
 
-Both use the same per-area ledger subscription; they release it when done (a second user in the
-same server process keeps it alive). A subscription also lapses on its own after five minutes
+`record_spikes` uses a per-area ledger subscription and releases it when done (a second user in
+the same server process keeps it alive). A subscription also lapses on its own after five minutes
 without a read.
 
 ## Look inside areas and neurons

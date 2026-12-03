@@ -55,6 +55,8 @@ total_spikes, first_fire_burst, last_fire_burst, runs:[[start,end]..](capped 20)
 
 ## 2. `hold_stimulus(area, voxels, duration_s, start_delay_s=0, background=False, verify=True)` and `get_stimulus_hold(hold_id, cancel=False)`
 
+> Superseded: `hold_stimulus` is now one FEAGI stimulus schedule (repeat every burst for `duration_s` as bursts) and returns at once with an integer `hold_id`. `background`, `verify` and the client post loop below are gone (`start_delay_s` stays, as the entry's burst offset), and `get_stimulus_hold` is read-only. See `stimulus_hold.py` and CHANGELOG.md.
+
 Reuses: `_post_stimulation`, `get_burst_counter`, `get_burst_engine_config`, the fire-history
 subscription of tool 1 (for verification), `STIMULATION_HOLD_MAX_MS` cap (30 s).
 
@@ -129,10 +131,15 @@ mean and max burst duration stay unavailable and are not faked.
 
 ## 6. Compact views
 
-- `get_region_circuit(region_id, include_child_regions=True, compact=False, synapse_counts=True)`:
-  `compact=True` returns `{region, title, members:[{name, dimensions}], edges:[{src, dst, rules:
-  [{rule, psc, delay, plastic}], synapses}]}` with names instead of ids; drops roles, boundary,
-  designated, isolated lists. Dimensions from `get_cortical_area_geometry`.
+- `get_region_circuit(region_id, include_child_regions=True, compact=False, synapse_counts=True,
+  include_rules=False, area=None, limit=None, offset=0)`: `compact=True` returns `{title,
+  member_count, edge_count, returned, offset, limit, next_offset, rules_included, area?,
+  members:[{name, dimensions}] (first page only), edges:[{src, dst, scope, synapses, rules?}]}`
+  with names instead of ids; drops roles, boundary, designated, isolated lists. Edges are
+  summary rows; `rules: [{rule, psc, delay, plastic}]` appear with `include_rules=True` or when
+  scoped to one `area` (only its edges). Edges are paged (default 100 summary rows, 40 with
+  rules, sized for the 20 KB reply budget); synapse counts are read for the page only.
+  Dimensions from `get_cortical_area_geometry`.
 - `get_cortical_map_detailed(compact=False, synapse_counts=True)`: same edge shape for the whole
   brain. Synapse counts skipped (flag in result) when the listed edges exceed 200 000.
 

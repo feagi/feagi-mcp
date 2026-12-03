@@ -154,7 +154,8 @@ answer never earned reward (check the answer timing above).
 ### Train and test a classifier
 
 Use `run_stimulus_protocol` for every step: one call presents all of a step's stimuli on the
-same bursts and records per-burst firing. Never run two protocol calls at once (they share
+same bursts. The default reply is per-step, per-area counts (`compact=False` for per-burst
+rows). Never run two protocol calls at once (they share
 bursts and double-post), and never present sample and label as two separate stimulate calls.
 
 1. Build: `create_classifier()`, map the sample area(s) with `classifier_sample` and each class
