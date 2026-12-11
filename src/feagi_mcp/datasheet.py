@@ -66,10 +66,34 @@ for _role in _BODY_ROLES["roles"]:
 BODY_PORT_ROLES = frozenset(r["id"] for r in _BODY_ROLES["roles"]) | frozenset(
     s["id"] for s in _BODY_ROLES.get("role_sets", [])
 )
+#: Sides a port may name: the vocabulary's own segment sides (``left``, ``right``). A port that fits
+#: either side leaves ``side`` out.
+BODY_SIDES = tuple(sorted({seg["side"] for seg in _BODY_ROLES["segments"] if seg["side"]}))
+#: Standard port sets (``nrs.port_sets/1``). Single home:
+#: ``nrs-embodiments/schemas/port-sets.json``; a vendored, byte-equal copy.
+#: Set id -> version -> port name -> role (set) the port drives.
+PORT_SETS_PATH = Path(__file__).with_name("port-sets.json")
+PORT_SETS: dict[str, dict[int, dict[str, str]]] = {}
+for _set in json.loads(PORT_SETS_PATH.read_text(encoding="utf-8"))["port_sets"]:
+    PORT_SETS.setdefault(_set["id"], {})[_set["version"]] = {
+        p["name"]: p["drives"] for p in _set["ports"]
+    }
 BODY_GRIPPER_ENUM = ("none", "optional", "required")
 MAX_BODY_JOINTS = 64
 MAX_BODY_USE_CASES = 8
 MAX_BODY_SEEDS = 64
+#: Adapter endpoint table (review 12): per IO endpoint the masked IO id, dimensions, the
+#: channel-to-registered-joint-name table; one stamp for the table.
+MAX_ADAPTER_ENDPOINTS = 16
+MAX_ENDPOINT_CHANNELS = 64
+ADAPTER_KEYS = frozenset({"endpoints", "stamp"})
+ADAPTER_ENDPOINT_KEYS = frozenset({"io_id", "dims", "channels"})
+ADAPTER_CHANNEL_KEYS = frozenset({"channel", "joint"})
+ADAPTER_STAMP_KEYS = frozenset({"robot_model", "mode", "controller_pack_version"})
+ADAPTER_MODES = ("sim", "physical")
+#: A cortical id is 8 bytes; the masked form zeroes the unit-index bytes 6-7, so its standard
+#: base64 (11 characters and one pad) always ends in "AAA=".
+_MASKED_IO_ID_RE = re.compile(r"^[A-Za-z0-9+/]{8}AAA=$")
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)$")
 
 #: Top-level keys the author may send. Anything else is rejected unless generated.
@@ -86,6 +110,7 @@ AUTHOR_TOP_KEYS = frozenset(
         "mistakes",
         "notes",
         "body",
+        "adapter",
     }
 )
 #: Top-level keys Composer computes; accepted and ignored (never an error).
@@ -93,7 +118,16 @@ GENERATED_TOP_KEYS = frozenset({"level", "burst", "dependencies"})
 #: Mandatory author keys per port: the key must be present; ``None`` means unknown and may
 #: publish; an absent key blocks publish (see :func:`missing_mandatory_keys`).
 MANDATORY_PORT_KEYS = VOCABULARY["mandatory_port_keys"]
-_OPTIONAL_PORT_KEYS = ("quantity", "unit", "range", "min_bins_that_pass", "fits")
+_OPTIONAL_PORT_KEYS = (
+    "quantity",
+    "unit",
+    "range",
+    "min_bins_that_pass",
+    "fits",
+    "port_set",
+    "side",
+    "required",
+)
 AUTHOR_PORT_KEYS = frozenset({"name", "dir", *MANDATORY_PORT_KEYS, *_OPTIONAL_PORT_KEYS})
 #: Port fit fields: extracted at publish, never typed; accepted when present and
 #: checked by ``_validate_port_fit``.
@@ -295,6 +329,8 @@ def validate_author_fields(doc: Any) -> list[str]:
 
     if doc.get("body") is not None:
         _validate_body(doc["body"], out)
+    if doc.get("adapter") is not None:
+        _validate_adapter(doc["adapter"], out)
     if isinstance(doc.get("ports"), list):
         ports = doc["ports"][:MAX_PORTS]
         _check_per_role_sets(ports, doc.get("body"), out)
@@ -420,6 +456,78 @@ def _validate_body(body: Any, out: list[str]) -> None:
                 _check_pose(seed["pose_deg"], f"{where}.pose_deg", used, out)
 
 
+def _validate_adapter(adapter: Any, out: list[str]) -> None:
+    """The optional ``adapter`` section: the endpoint table of a robot adapter that keeps its
+    wiring.
+    """
+    if not isinstance(adapter, dict):
+        out.append("adapter: must be an object")
+        return
+    _check_keys(adapter, ADAPTER_KEYS, "adapter", out)
+    stamp = adapter.get("stamp")
+    if not isinstance(stamp, dict):
+        out.append("adapter.stamp: required, an object")
+    else:
+        _check_keys(stamp, ADAPTER_STAMP_KEYS, "adapter.stamp", out)
+        for key in ("robot_model", "controller_pack_version"):
+            value = stamp.get(key)
+            if not isinstance(value, str) or not value.strip():
+                out.append(f"adapter.stamp.{key}: required, a non-empty string")
+            else:
+                _check_text(value, f"adapter.stamp.{key}", out, nullable=False)
+        if stamp.get("mode") not in ADAPTER_MODES:
+            out.append(f"adapter.stamp.mode: required, one of {list(ADAPTER_MODES)}")
+    if "endpoints" not in adapter:
+        out.append("adapter.endpoints: required, a list of IO endpoints")
+        return
+    endpoints = _check_list(adapter["endpoints"], "adapter.endpoints", MAX_ADAPTER_ENDPOINTS, out)
+    if isinstance(adapter["endpoints"], list) and not endpoints:
+        out.append("adapter.endpoints: must hold at least one endpoint")
+    for i, endpoint in enumerate(endpoints):
+        where = f"adapter.endpoints[{i}]"
+        if not isinstance(endpoint, dict):
+            out.append(f"{where}: must be an object")
+            continue
+        _check_keys(endpoint, ADAPTER_ENDPOINT_KEYS, where, out)
+        io_id = endpoint.get("io_id")
+        if not isinstance(io_id, str) or not _MASKED_IO_ID_RE.match(io_id):
+            out.append(f"{where}.io_id: required, a cortical id with the unit index masked")
+        dims = endpoint.get("dims")
+        if (
+            not isinstance(dims, list)
+            or len(dims) != 3
+            or any(not _is_int(d) or d < 1 for d in dims)
+        ):
+            out.append(f"{where}.dims: required, three integers >= 1")
+        if "channels" not in endpoint:
+            out.append(f"{where}.channels: required, a list of channel and joint name rows")
+            continue
+        seen_channels: set[int] = set()
+        seen_joints: set[str] = set()
+        rows = _check_list(endpoint["channels"], f"{where}.channels", MAX_ENDPOINT_CHANNELS, out)
+        for j, row in enumerate(rows):
+            at = f"{where}.channels[{j}]"
+            if not isinstance(row, dict):
+                out.append(f"{at}: must be an object")
+                continue
+            _check_keys(row, ADAPTER_CHANNEL_KEYS, at, out)
+            channel = row.get("channel")
+            if not _is_int(channel) or channel < 0:
+                out.append(f"{at}.channel: required, an integer >= 0")
+            elif channel in seen_channels:
+                out.append(f"{at}.channel: {channel} is listed twice")
+            else:
+                seen_channels.add(channel)
+            joint = row.get("joint")
+            if not isinstance(joint, str) or not joint.strip():
+                out.append(f"{at}.joint: required, the registered joint name")
+            elif joint in seen_joints:
+                out.append(f"{at}.joint: {joint!r} is listed twice")
+            else:
+                _check_text(joint, f"{at}.joint", out, nullable=False)
+                seen_joints.add(joint)
+
+
 def _check_pose(pose: Any, where: str, used: set[str], out: list[str]) -> None:
     if not isinstance(pose, dict):
         out.append(f"{where}: must be an object of joint role -> degrees")
@@ -504,8 +612,16 @@ def _validate_port_fit(port: dict[str, Any], where: str, out: list[str]) -> None
                     continue
                 if isinstance(item, dict):
                     for key in item:
-                        if key not in ("per_role", "cells_each"):
+                        if key not in ("per_role", "cells_each", "order"):
                             out.append(f"{at}.{axis}.{key}: is not a known field")
+                    if "order" in item and not (
+                        item["order"] == "joints_used"
+                        and item.get("per_role") in ("joints_used", "joints_required")
+                    ):
+                        out.append(
+                            f"{at}.{axis}.order: must be joints_used, and only with per_role "
+                            "joints_used or joints_required"
+                        )
                     if item.get("per_role") not in SIZE_PER_ROLE_SETS:
                         out.append(
                             f"{at}.{axis}.per_role: must be one of {', '.join(SIZE_PER_ROLE_SETS)}"
@@ -519,6 +635,7 @@ def _validate_port_fit(port: dict[str, Any], where: str, out: list[str]) -> None
                     out.append(
                         f"{at}.{axis}: must be a positive whole number or {{per_role, cells_each}}"
                     )
+    _validate_port_set_fields(port, where, out)
     if "precision" in port:
         prec, at = port["precision"], f"{where}.precision"
         if not isinstance(prec, dict):
@@ -532,6 +649,43 @@ def _validate_port_fit(port: dict[str, Any], where: str, out: list[str]) -> None
                 out.append(f"{at}.deg_per_bin: must be a number above 0")
             if prec.get("source") not in PRECISION_SOURCES:
                 out.append(f"{at}.source: must be one of {', '.join(PRECISION_SOURCES)}")
+
+
+def _validate_port_set_fields(port: dict[str, Any], where: str, out: list[str]) -> None:
+    """Author-entered ``port_set`` {id, version, port}, ``side`` and ``required`` on one port.
+
+    ``port_set`` must name a set, version and port in the standard port-set file; when the port also
+    has a ``body_role`` it must be the role (set) that port drives.
+    """
+    if port.get("side") is not None and port["side"] not in BODY_SIDES:
+        out.append(
+            f"{where}.side: must be one of {', '.join(BODY_SIDES)} (leave it out when either fits)"
+        )
+    if port.get("required") is not None and not isinstance(port["required"], bool):
+        out.append(f"{where}.required: must be true or false")
+    ref = port.get("port_set")
+    if ref is None:
+        return
+    at = f"{where}.port_set"
+    if not isinstance(ref, dict):
+        out.append(f"{at}: must be an object with id, version and port")
+        return
+    for key in ref:
+        if key not in ("id", "version", "port"):
+            out.append(f"{at}.{key}: is not a known field")
+    versions = PORT_SETS.get(ref["id"]) if isinstance(ref.get("id"), str) else None
+    if versions is None:
+        out.append(f"{at}.id: must be one of {', '.join(PORT_SETS)}")
+        return
+    ports = versions.get(ref["version"]) if _is_int(ref.get("version")) else None
+    if ports is None:
+        out.append(f"{at}.version: {ref['id']} has versions {', '.join(map(str, versions))}")
+        return
+    drives = ports.get(ref["port"]) if isinstance(ref.get("port"), str) else None
+    if drives is None:
+        out.append(f"{at}.port: {ref['id']} has ports {', '.join(ports)}")
+    elif "body_role" in port and port["body_role"] != drives:
+        out.append(f"{where}.body_role: port {ref['port']} of {ref['id']} drives {drives}")
 
 
 def _validate_fit(fit: Any, where: str, out: list[str]) -> None:

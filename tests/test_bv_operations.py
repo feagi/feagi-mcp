@@ -140,3 +140,11 @@ def test_list_operation_summaries_exposes_required_body_fields():
     for op_id in REGION_BODY_OPS:
         assert rows[op_id]["required_body_fields"] == ["region_id"]
     assert "required_body_fields" not in rows["get_genome_file_name"]
+
+
+def test_io_plates_read_only_operation():
+    op = BV_OPERATION_BY_ID["get_connectome_io_plates"]
+    assert op.method == "GET"
+    assert op.path_template == "/v1/connectome/io_plates"
+    assert "post_connectome_io_plates_unlock" not in BV_OPERATION_BY_ID
+    assert not any("io_plate_scope" in o.path_template for o in BV_OPERATIONS)

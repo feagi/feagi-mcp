@@ -117,8 +117,8 @@ parameter that does not exist, or if the plugin version drifts from `pyproject.t
 ### Agent Introspection
 - `get_registered_agents` - List registered agents with ids and `agent_name`
 - `get_agent_properties` - Get agent type, capabilities, version, connection info
-- `get_agent_device_registrations` - Inspect motor/sensor structure, group_ids, control modes. Prefer `get_motor_group_summary` / `explain_cortical_area_naming` for musculoskeletal agents.
-- `compare_device_registration_store` - Compact session vs descriptor registration keys (`poll_source`, leftover `SegmentedVision`)
+- `get_agent_device_registrations` - One entry per sensor and motor unit with channel names and ranges (`full=true` for the raw record). Prefer `get_motor_group_summary` / `explain_cortical_area_naming` for musculoskeletal agents.
+- `compare_device_registration_store` - Compact session vs descriptor registration keys (`poll_source`, leftover `SegmentedVision`); `save_as` / `compare_to` list the sensors and motors added, removed or changed since a saved moment
 - `get_motor_group_summary` - Compact motor bundle titles, unit ids, and channel counts
 - `explain_cortical_area_naming` - Why a live area has its title (e.g. `ungrouped-1`)
 

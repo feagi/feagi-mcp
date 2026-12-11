@@ -63,9 +63,14 @@ Downstream areas learn from *which* neuron fires. When a circuit must react per 
 per class ("obstacle nearer than X"), expand the plane:
 `expand_value_to_bins(src, levels, name, brain_region_id, position)` creates a
 `W x H x levels` area whose threshold rises along Z and maps the plane into it with
-`projector`. Bin `z` fires when the value is at least `(z + 0.5) / levels`: a cumulative
-(thermometer) code. For a class map use `levels = class_count`; class `c` fires bins 0 to c.
-For one-hot bins, add an inhibitory mapping from each bin to the bin below.
+`projector`. Bin `z` fires when the value is at least
+`value_min + (z + 0.5) * (value_max - value_min) / levels`: a cumulative (thermometer) code.
+Pass `value_min` when the plane carries a band (otherwise bin 0 always fires) and `src_range`
+`[first, last]` to bin only an x slice of a wide plane. For a class map use
+`levels = class_count`; class `c` fires bins 0 to c. For one-hot bins pass `coding="one_hot"`:
+it adds a second area wired as the two-area pattern in
+[genome-design-patterns.md](genome-design-patterns.md) "Two-area one-hot". Never inhibit the
+bin below inside one area (it alternates by parity when the thermometer is re-driven).
 
 Keep the plane for transport, readout, scoring, visualization, and MP replay. Expand to bins
 when synapses must specialize by range or class, or when a scanner classifier reads the area

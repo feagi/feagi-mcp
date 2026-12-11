@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,6 +18,7 @@ from feagi_mcp.mujoco_scene_control import (
     loopback_base_url,
     normalize_size_mm,
     scene_object_payload,
+    suggest_scene_id,
 )
 
 
@@ -420,3 +424,307 @@ async def test_body_appearance_is_a_live_action_with_a_read_section(
     assert posted[-1] == {"action": "apply_body_appearance", "overrides": overrides}
     read = await client.read_config(section="list_body_appearance")
     assert read["sections"]["list_body_appearance"] == {"action": "list_body_appearance"}
+
+
+def test_scene_object_accepts_orientation_and_omits_it_by_default() -> None:
+    base = {
+        "object_id": "slab",
+        "shape": "box",
+        "size_mm": [40, 10, 5],
+        "position_mm": [0, 0, 0],
+        "dynamic": False,
+    }
+    assert "quat" not in scene_object_payload(**base)
+    assert scene_object_payload(**base, quat=[1, 0, 0, 0])["quat"] == [1.0, 0.0, 0.0, 0.0]
+    with pytest.raises(ValueError, match="quat"):
+        scene_object_payload(**base, quat=[1, 0, 0])
+    with pytest.raises(ValueError, match="quat"):
+        scene_object_payload(**base, quat=[0, 0, 0, 0])
+
+
+def test_scene_object_accepts_bin_with_full_outer_size() -> None:
+    payload = scene_object_payload(
+        object_id="tray",
+        shape="bin",
+        size_mm=[120, 80, 50],
+        position_mm=[0, 0, 0],
+        dynamic=False,
+    )
+    assert payload["shape"] == "bin"
+    assert payload["size_mm"] == [120, 80, 50]
+
+
+def test_scene_object_rejects_unknown_shape_listing_bin() -> None:
+    with pytest.raises(ValueError, match="bin"):
+        scene_object_payload(
+            object_id="x", shape="cone", size_mm=[1, 1, 1], position_mm=[0, 0, 0], dynamic=False
+        )
+
+
+# --- conveyor and feeder items -------------------------------------------------------------
+
+_CONTROLLER_DIR = (
+    Path(__file__).resolve().parents[2]
+    / "nrs-embodiments"
+    / "controllers"
+    / "simulators"
+    / "mujoco"
+)
+_CONTROLLER_PYTHONS = (
+    Path(__file__).resolve().parents[2] / "nrs-embodiments" / ".venv-dev" / "bin" / "python",
+    Path(__file__).resolve().parents[2] / "nrs-embodiments" / ".venv-py312" / "bin" / "python",
+)
+_PARSE_SCRIPT = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from mujoco_scene_objects import parse_scene_objects, SceneObjectError
+docs = json.load(sys.stdin)
+try:
+    print(json.dumps({"ok": True, "items": [i.to_dict() for i in parse_scene_objects(docs)]}))
+except SceneObjectError as exc:
+    print(json.dumps({"ok": False, "error": str(exc)}))
+"""
+
+
+def _controller_parse(docs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run the controller's own ``parse_scene_objects`` (a python that has mujoco, since the
+    feagi-mcp venv has none); skip the test when no such python exists."""
+    for python in _CONTROLLER_PYTHONS:
+        if python.exists() and (_CONTROLLER_DIR / "mujoco_scene_objects.py").exists():
+            done = subprocess.run(
+                [str(python), "-I", "-c", _PARSE_SCRIPT, str(_CONTROLLER_DIR)],
+                input=json.dumps(docs),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if done.returncode == 0:
+                return json.loads(done.stdout)
+    pytest.skip("no python with mujoco found under nrs-embodiments")
+
+
+def _belt(**over: Any) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "object_id": "belt",
+        "shape": "conveyor",
+        "position_mm": [300, 0],
+        "length_mm": 800,
+        "width_mm": 200,
+        "height_from_floor_mm": 300,
+        "direction": "-y",
+        "speed_mm_s": 80,
+    }
+    args.update(over)
+    return scene_object_payload(**args)
+
+
+def _feeder(**over: Any) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "object_id": "feed",
+        "kind": "feeder",
+        "position_mm": [300, 0, 500],
+        "interval_s": 2,
+        "pool_size": 5,
+        "shape": "sphere",
+        "size_mm": [20],
+        "mass_g": 30,
+        "rgba": [1, 0, 0, 1],
+    }
+    args.update(over)
+    return scene_object_payload(**args)
+
+
+def test_conveyor_and_feeder_docs_parse_with_controller() -> None:
+    docs = [_belt(), _feeder(), _belt(object_id="minimal", direction=None, speed_mm_s=None)]
+    reply = _controller_parse(docs)
+    assert reply["ok"] is True, reply
+    belt, feeder, minimal = reply["items"]
+    assert (belt["length_mm"], belt["direction"], belt["speed_mm_s"]) == (800.0, "-y", 80.0)
+    assert feeder["kind"] == "feeder" and feeder["pool_size"] == 5
+    assert feeder["size_mm"] == [20.0, 20.0, 20.0]
+    assert (minimal["direction"], minimal["speed_mm_s"]) == ("+x", 50.0)
+    assert (
+        _controller_parse(
+            [
+                _feeder(
+                    position_mm=[0, 0, 100],
+                    shape=None,
+                    size_mm=None,
+                    mass_g=None,
+                    rgba=None,
+                    interval_s=None,
+                    pool_size=None,
+                )
+            ]
+        )["ok"]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: _belt(length_mm=50),
+        lambda: _belt(length_mm=6000),
+        lambda: _belt(width_mm=10),
+        lambda: _belt(height_from_floor_mm=5000),
+        lambda: _belt(speed_mm_s=501),
+        lambda: _belt(direction="up"),
+        lambda: _belt(length_mm=None),
+        lambda: _belt(position_mm=None),
+        lambda: _belt(size_mm=[1, 1, 1]),
+        lambda: _feeder(interval_s=0.1),
+        lambda: _feeder(interval_s=61),
+        lambda: _feeder(pool_size=0),
+        lambda: _feeder(pool_size=51),
+        lambda: _feeder(pool_size=2.5),
+        lambda: _feeder(shape="bin"),
+        lambda: _feeder(shape="conveyor"),
+        lambda: _feeder(size_mm=[0, 1, 1], shape="box"),
+        lambda: _feeder(position_mm=None),
+        lambda: _feeder(direction="+x"),
+        lambda: scene_object_payload(
+            object_id="b", shape="box", size_mm=[1, 1, 1], position_mm=[0, 0, 0], speed_mm_s=5
+        ),
+        lambda: scene_object_payload(object_id="b", kind="belt", position_mm=[0, 0, 0]),
+    ],
+)
+def test_conveyor_and_feeder_out_of_range_refused(build: Any) -> None:
+    with pytest.raises(ValueError):
+        build()
+
+
+def test_out_of_range_belt_values_also_refused_by_controller() -> None:
+    bad = {**_belt(), "length_mm": 50}
+    assert _controller_parse([bad])["ok"] is False
+
+
+def test_plain_object_doc_is_unchanged() -> None:
+    assert scene_object_payload(
+        object_id=" ball ",
+        shape="sphere",
+        size_mm=[20],
+        position_mm=[1, 2, 3],
+        dynamic=True,
+        mass_g=50,
+        friction=[1, 0.1, 0.01],
+        quat=[1, 0, 0, 0],
+    ) == {
+        "id": "ball",
+        "shape": "sphere",
+        "size_mm": [20, 20, 20],
+        "position_mm": [1, 2, 3],
+        "rgba": [0.2, 0.6, 1.0, 1.0],
+        "dynamic": True,
+        "mass_g": 50,
+        "friction": [1.0, 0.1, 0.01],
+        "quat": [1.0, 0.0, 0.0, 0.0],
+    }
+    assert list(
+        scene_object_payload(
+            object_id="t", shape="box", size_mm=[1, 2, 3], position_mm=[0, 0, 0], dynamic=False
+        )
+    ) == ["id", "shape", "size_mm", "position_mm", "rgba", "dynamic"]
+
+
+@pytest.mark.asyncio
+async def test_apply_scene_objects_passes_conveyor_and_feeder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("feagi_mcp.mujoco_scene_control.discover_endpoint", lambda _c: _endpoint())
+    posted: list[dict[str, Any]] = []
+
+    async def poster(_url: str, payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+        posted.append(payload)
+        return {"ok": True, "result": {}}
+
+    # A conveyor read back from the controller carries its own size_mm; it is left alone.
+    belt = {**_belt(), "size_mm": [800.0, 200.0, 300.0]}
+    feeder = {**_feeder(), "size_mm": [20]}
+    ball = {"id": "b", "shape": "sphere", "size_mm": [15], "position_mm": [0, 0, 0]}
+    await MujocoSceneControl(poster=poster).command(
+        "apply_scene_objects", {"objects": [belt, feeder, ball]}
+    )
+    sent = posted[0]["objects"]
+    assert sent[0] == belt
+    assert sent[1]["size_mm"] == [20, 20, 20] and sent[1]["kind"] == "feeder"
+    assert sent[2]["size_mm"] == [15, 15, 15]
+
+
+def _controller_shaped(doc: dict[str, Any]) -> dict[str, Any]:
+    """Mirror of the controller's ``to_dict`` for these two kinds (every field present)."""
+    if doc.get("kind") == "feeder":
+        return {
+            "kind": "feeder",
+            "id": doc["id"],
+            "position_mm": doc["position_mm"],
+            "interval_s": doc.get("interval_s", 3.0),
+            "pool_size": doc.get("pool_size", 10),
+            "shape": doc.get("shape", "box"),
+            "size_mm": doc.get("size_mm", [25.0] * 3),
+            "mass_g": doc.get("mass_g", 50.0),
+            "rgba": doc.get("rgba", [1.0, 0.0, 0.0, 1.0]),
+            "friction": doc.get("friction"),
+        }
+    return {
+        "length_mm": doc["length_mm"],
+        "width_mm": doc["width_mm"],
+        "height_from_floor_mm": doc["height_from_floor_mm"],
+        "direction": doc.get("direction", "+x"),
+        "speed_mm_s": doc.get("speed_mm_s", 50.0),
+        "kind": "object",
+        "id": doc["id"],
+        "shape": "conveyor",
+        "size_mm": [doc["length_mm"], doc["width_mm"], doc["height_from_floor_mm"]],
+        "position_mm": [*doc["position_mm"][:2], 0.0],
+        "rgba": doc.get("rgba", [0.5, 0.5, 0.5, 1.0]),
+        "dynamic": False,
+        "mass_g": None,
+        "friction": doc.get("friction"),
+        "quat": None,
+        "xml": None,
+        "xml_path": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_list_reply_with_50_feeders_and_conveyors_under_20kb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("feagi_mcp.mujoco_scene_control.discover_endpoint", lambda _c: _endpoint())
+    items = []
+    for i in range(25):
+        items.append(_controller_shaped(_belt(object_id=f"conveyor_belt_{i:02d}")))
+        items.append(_controller_shaped(_feeder(object_id=f"feeder_source_{i:02d}")))
+    assert len(items) == 50
+
+    async def poster(_url: str, _payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+        return {"ok": True, "result": {"objects": items}}
+
+    reply = await MujocoSceneControl(poster=poster).read_config(section="list_scene_objects")
+    size = len(json.dumps(reply, separators=(",", ":")).encode())  # as tool_reply_bytes
+    print(f"50-item list reply: {size} bytes")
+    assert reply["ok"] is True
+    assert size < 20 * 1024
+
+
+def test_scene_id_rule_refuses_camel_case_and_suggests_a_name() -> None:
+    with pytest.raises(ValueError, match="try 'belt_a'"):
+        _belt(object_id="beltA")
+    assert suggest_scene_id("2nd Cup") == "object_2nd_cup"
+    assert _belt(object_id="belt_a")["id"] == "belt_a"
+
+
+def test_scene_id_rule_checks_the_feeder_id() -> None:
+    with pytest.raises(ValueError, match="try 'feed_one'"):
+        _feeder(object_id="feedOne")
+    assert _feeder(object_id="feed_one")["id"] == "feed_one"
+
+
+@pytest.mark.asyncio
+async def test_apply_scene_objects_refuses_a_bad_id() -> None:
+    result = await MujocoSceneControl().command(
+        "apply_scene_objects", {"objects": [{**_belt(), "id": "beltA"}]}
+    )
+    assert result["ok"] is False and "belt_a" in result["error"]

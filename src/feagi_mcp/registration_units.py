@@ -94,7 +94,7 @@ def section_for_group(group: str) -> str:
     raise RegistrationError(f"only IPU/OPU areas have registered units, not {kind or '?'}")
 
 
-def _unit_entries(units: Any) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+def unit_entries(units: Any) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
     """``(definition, properties)`` of one unit key (registered as ``[definition, properties]``)."""
     found: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     if isinstance(units, list):
@@ -126,7 +126,7 @@ def match_unit(
     matches: list[UnitMatch] = []
     rejected: list[str] = []
     for unit_key, entries in units.items():
-        for meta, props in _unit_entries(entries):
+        for meta, props in unit_entries(entries):
             if meta.get("cortical_unit_index") != unit_id:
                 continue
             try:

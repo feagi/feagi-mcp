@@ -366,14 +366,16 @@ class TestClientSynapseCounts:
         async def ipu():
             return ["I"]
 
-        async def listing(cid, direction="outgoing", view="edges", **_):
-            assert direction == "incoming"
-            assert view == "summary"
-            return {"synapse_count": {"A": 14, "B": 6}[cid]}
+        async def props(cid):
+            return {"incoming_synapse_count": {"A": 14, "B": 6}[cid]}
+
+        async def no_listing(*_a, **_k):
+            raise AssertionError("total must not fetch synapse listings")
 
         monkeypatch.setattr(client, "get_cortical_id_name_mapping", mapping)
         monkeypatch.setattr(client, "list_ipu_areas", ipu)
-        monkeypatch.setattr(client, "list_area_synapses", listing)
+        monkeypatch.setattr(client, "fetch_cortical_area_properties", props)
+        monkeypatch.setattr(client, "list_area_synapses", no_listing)
         result = await client.get_total_synapse_count()
         assert result["total_incoming_synapses"] == 20
         assert result["per_area"] == {"Alpha": 14, "Beta": 6}

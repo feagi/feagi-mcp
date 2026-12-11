@@ -1,0 +1,30 @@
+{
+  "format": "nrs.port_sets/1",
+  "description": "Standard port sets a brain block can implement. A datasheet port names one as port_set {id, version, port}; the port's `drives` is the body role set or role it moves or reads, and must equal the port's body_role. Units and value range per port are deliberately not defined yet: until a later version adds them, a port uses the body vocabulary's existing units (body-roles.json `units`). Single home: nrs-embodiments/schemas; byte-equal copies in feagi-mcp, nrs-composer and feagi-desktop.",
+  "port_sets": [
+    {
+      "id": "arm_ports",
+      "name": "Arm ports",
+      "version": 1,
+      "ports": [
+        { "name": "move", "drives": "arm_joints", "required": true }
+      ]
+    },
+    {
+      "id": "grasp_ports",
+      "name": "Grasp ports",
+      "version": 1,
+      "ports": [
+        { "name": "grip", "drives": "gripper.jaw_close", "required": false }
+      ]
+    },
+    {
+      "id": "hand_ports",
+      "name": "Hand ports",
+      "version": 1,
+      "ports": [
+        { "name": "fingers", "drives": "hand_joints", "required": true }
+      ]
+    }
+  ]
+}

@@ -33,9 +33,9 @@ the release artifact; the author supplies meaning (code, sign, function) and mea
 - **Reading `fits` and `min_bins_that_pass`:** `fits` lists device kinds the port natively matches
   (advisory, never wiring). `min_bins_that_pass` is the fewest bins that still pass acceptance; with
   fewer bins the port cannot be used as is.
-- **Burst-rate mismatch:** derive your own burst rate first. If it differs from the block's `burst`,
-  rescale the block's burst-counted settings in the same change and re-run its `acceptance`, or reject
-  the block. Never run it unchanged and never edit its internal areas.
+- **Burst-rate mismatch:** derive your own burst rate from the body and keep it. If the block's
+  `burst` differs, name both rates and run the block at yours (Studio warns the same way). Never
+  edit its internal areas.
 - **Without Studio:** `get_block_datasheet` and `check_port_contract` run only through Studio. Without it,
   ask the user for the block's datasheet and compare each port with `list_io_areas_compact` by hand,
   and say the contract was not machine-checked.

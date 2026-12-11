@@ -120,21 +120,64 @@ def value_destination_updates(threshold: float) -> dict[str, Any]:
     }
 
 
-def bins_geometry(levels: int, value_max: float) -> dict[str, float]:
+def bins_geometry(levels: int, value_max: float, value_min: float = 0.0) -> dict[str, float]:
     """Threshold ramp for a ``W x H x levels`` bin area fed from a value plane.
 
-    Bin ``z`` fires when the value is at least ``(z + 0.5) * value_max / levels``,
-    so a value in level ``k`` (1-based) fires bins ``0..k-1``: a cumulative
-    (thermometer) code. Class value ``(c + 1) / N`` with ``levels == N`` fires
-    bins ``0..=c``.
+    The bins span ``[value_min, value_max]`` in ``levels`` equal steps. Bin ``z`` fires when
+    the value is at least ``value_min + (z + 0.5) * step`` with ``step = (value_max -
+    value_min) / levels``, so a value in level ``k`` (1-based) fires bins ``0..k-1``: a
+    cumulative (thermometer) code. With ``value_min = 0``, class value ``(c + 1) / N`` and
+    ``levels == N`` fire bins ``0..=c``. A plane whose values sit in a band (for example
+    ``[0.1, 1.0]``) needs ``value_min`` at the band's low edge, otherwise bin 0 always fires.
     """
     error = class_count_error(levels)
     if error:
         raise ValueError(error.replace("class_count", "levels"))
-    if not isinstance(value_max, (int, float)) or value_max <= 0:
+    if not isinstance(value_max, (int, float)) or isinstance(value_max, bool) or value_max <= 0:
         raise ValueError("value_max must be > 0")
-    step = float(value_max) / float(levels)
-    return {"base_threshold": step * THRESHOLD_LEVEL_FRACTION, "threshold_increment_z": step}
+    if (
+        not isinstance(value_min, (int, float))
+        or isinstance(value_min, bool)
+        or value_min < 0
+        or value_min >= value_max
+    ):
+        raise ValueError("value_min must be >= 0 and below value_max")
+    step = (float(value_max) - float(value_min)) / float(levels)
+    return {
+        "base_threshold": float(value_min) + step * THRESHOLD_LEVEL_FRACTION,
+        "threshold_increment_z": step,
+    }
+
+
+def validate_src_range(src_range: Any, width: int) -> tuple[int, int] | str:
+    """``(first, last)`` source x indices (inclusive) inside ``width``, or the reason it is bad."""
+    if (
+        not isinstance(src_range, (list, tuple))
+        or len(src_range) != 2
+        or any(isinstance(v, bool) or not isinstance(v, int) for v in src_range)
+    ):
+        return "src_range must be [first, last]: two integers (source x indices, inclusive)"
+    first, last = int(src_range[0]), int(src_range[1])
+    if first < 0 or last < first or last >= width:
+        return f"src_range {[first, last]} must satisfy 0 <= first <= last < source width {width}"
+    return first, last
+
+
+def slice_pattern_row(first: int, last: int) -> list[list[Any]]:
+    """One ``patterns`` row: source x ``first..last`` (value layer) to bin column ``x - first``.
+
+    The destination x is ``?-first`` (``?`` when first is 0), y is the source's, and z is every
+    bin, so a slice of a wide value plane feeds a bin area exactly ``last - first + 1`` wide.
+    """
+    src_x: Any = f"{first}..{last}" if last > first else first
+    dst_x = f"?-{first}" if first > 0 else "?"
+    return [[src_x, "*", 0], [dst_x, "?", "*"]]
+
+
+#: Same-position and one-bin-below rows of the two-area one-hot pattern (OneHot[z] =
+#: Thermo[z] - Thermo[z + 1]). Both rules use the same axonal delay.
+ONE_HOT_SAME_ROW: list[list[Any]] = [["*", "*", "*"], ["?", "?", "?"]]
+ONE_HOT_BELOW_ROW: list[list[Any]] = [["*", "*", "*"], ["?", "?", "?-1"]]
 
 
 def escalate_for_exact_values(report: dict[str, Any], class_count: int) -> dict[str, Any]:

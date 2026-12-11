@@ -64,6 +64,7 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 - `control_burst_engine()`: Burst engine control (`POST /v1/burst_engine/control`).
 - `pause_burst_engine()`: Hold (pause) the burst engine (`POST /v1/burst_engine/hold`).
 - `resume_burst_engine()`: Resume the burst engine after a hold (`POST /v1/burst_engine/resume`).
+- `step_burst_engine()`: Run `n` bursts while the engine is held (`POST /v1/burst_engine/step`).
 - `set_burst_engine_frequency()`: Set the running brain's burst frequency. This call is the whole change.
 
 ## Agents and embodiment
@@ -75,10 +76,10 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 - `get_agent_joint_map()`: Get a focused actuator-to-OPU mapping for a registered agent.
 - `get_agent_device_registrations()`: Get device registrations for an agent showing motor/sensor structure.
 - `list_agent_capabilities_all()`: Raw multi-agent capabilities payload (`/v1/agent/capabilities/all`).
-- `compare_device_registration_store()`: Compare session vs descriptor device-registration stores (compact).
+- `compare_device_registration_store()`: Compare device registrations: session vs descriptor store, or now vs a saved moment.
 - `get_agent_connection_endpoints()`: Get the live FEAGI agent connection endpoints (ZMQ/WebSocket) and burst rate.
 - `send_motor_command()`: Command one robot channel to a fraction or value via OPU stimulation (fence-checked).
-- `auto_polarity_probe()`: Empirically discover OPU column -> sensor direction by force-firing each column.
+- `auto_polarity_probe()`: Empirically check what each OPU channel drives: sensor direction or actuator command.
 - `list_controller_bridges()`: List all active controller bridges (xARM, MuJoCo, ROS2, etc.) discovered on this machine.
 - `get_embodiment_status()`: Get the robot controller's own status (the controller's `GET /status`).
 - `embodiment_discover_introspection_endpoint()`: Locate a controller's introspection HTTP endpoint via the launcher descriptor.
@@ -94,7 +95,7 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 
 - `get_mujoco_scene_config()`: Read live MuJoCo settings (`section="fence"` for the compact fence status only).
 - `configure_mujoco_scene()`: Apply one MuJoCo settings action on the running controller.
-- `add_mujoco_scene_object()`: Add one primitive to the running MuJoCo scene without removing the others.
+- `add_mujoco_scene_object()`: Add one primitive, conveyor or feeder to the running MuJoCo scene, keeping the others.
 - `set_safety_boundary()`: Set the safety boundary (Cartesian box) for the experiment and robot.
 - `composer_list_simulator_packs()`: Query Composer public catalog of shared simulator asset packs (GCS-backed).
 - `composer_get_simulator_pack_versions()`: List semver versions indexed for `pack_id` on Composer.

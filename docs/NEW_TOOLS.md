@@ -15,7 +15,10 @@ Added 11 new diagnostic and genome editing tools to enable programmatic genome m
 ### 2. `get_agent_device_registrations`
 **Purpose**: Get motor/sensor structure from agent's device registration  
 **Endpoint**: `/v1/agent/{agent_id}/device_registrations`  
-**Returns**: 
+**Returns** (default): one entry per sensor or motor unit: `unit`
+(`sensor|motor/type/cortical_unit_index`), `name`, `flags`, `coder`,
+`incremental_step_size_0_1` and `channels` (name and physical range), under 20 KB.
+**With `full=true`**: the raw record:
 - `output_units_and_decoder_properties`: Motor configuration with group_ids, control modes
 - `input_units_and_encoder_properties`: Sensor configuration
 - Channel metadata: joint names, actuator types, control semantics
@@ -59,6 +62,13 @@ on ``/v1/agent/capabilities/all``; the client now reads that sibling field.
 Use this instead of `list_agent_capabilities_all` when deleted `isvi` areas
 keep returning. Auto-create prefers the **descriptor** store; capabilities/all
 only shows the live session.
+
+**Before/after**: `save_as="<label>"` saves the current session registrations to
+`var/registrations/` (or `$FEAGI_MCP_REGISTRATIONS_DIR`); `compare_to="<label>"`
+returns only the agents, units and channels added, removed or changed since.
+Entries are matched by agent name, unit index and channel, so list order and a
+new `agent_id` are not differences. The descriptor store and cortical areas are
+not covered.
 
 ### 2c. `get_log_tail`
 **Purpose**: Filtered FEAGI process logs  

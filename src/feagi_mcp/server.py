@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from feagi_mcp import registration_diff
 from feagi_mcp.aligned_trace import record_aligned_trace_window
 from feagi_mcp.area_refs import resolve_area_arguments
 from feagi_mcp.balance_measurement import measure_balance_window
@@ -29,6 +30,7 @@ from feagi_mcp.experiment_status import (
 from feagi_mcp.feagi_client import (
     FeagiClient,
     analyze_genome_completeness,
+    collect_device_registrations,
     cortical_area_region_titles,
     project_cortical_area_brief_row,
     project_cortical_area_catalog_row,
@@ -57,6 +59,7 @@ from feagi_mcp.placement_policy import (
     parse_region_coordinate_3d,
     suggest_anchor_positions,
 )
+from feagi_mcp.registration_summary import summarize_registrations
 from feagi_mcp.run_analysis import analyze_spikes_csv
 from feagi_mcp.snapshots import SnapshotManager, validate_label
 from feagi_mcp.spike_record import FOREGROUND_BUDGET_S
@@ -922,9 +925,9 @@ async def run_stimulus_protocol(
 ) -> dict[str, Any]:
     """Present a timed stimulus sequence and record per-burst firing in one call.
 
-    Posts are wall-clock: they land on only some bursts at a high burst rate, and a
-    step's length counts posts rather than bursts. For a burst-exact trial use
-    ``schedule_stimulus`` together with ``record_spikes``.
+    Posts are burst-gated (one per new burst counter value) and firing is read from the
+    Fire Ledger, so a step's length counts bursts and no burst is skipped at a high FEAGI
+    refresh rate.
 
     The default reply is a summary per step and per area (fire counts, not voxels).
     Pass ``compact=False`` for per-burst rows. When that reply would exceed the size
@@ -934,8 +937,9 @@ async def run_stimulus_protocol(
     Replaces running a hold (``stimulate_area_batch`` with ``bursts``) and a
     monitor concurrently. On each new burst counter value all of a step's
     stimuli are posted as ONE ``manual_stimulation`` payload (every area fires
-    on the same burst), then the fire queue is read and each distinct sample
-    ``timestep`` is recorded once, keeping only ``record_areas``. Total bursts
+    on the same burst). ``record_areas`` are read from the Fire Ledger (one frame per
+    burst, subscribed before the first post, read after the last burst), not per burst
+    from the fire queue. ``bursts_missed`` lists bursts with no ledger frame. Total bursts
     are capped at 30 s of bursts. Memory-area neurons appear at (0,0,0).
 
     Args:
@@ -1371,6 +1375,8 @@ async def build_circuit_from_spec(
     Ports: ``ports`` ({inputs: [area names], outputs: [area names]}) declares the block's
     interface; a real run writes it to the region's ``designated_inputs`` / ``designated_outputs``
     (``PUT /v1/region/region``, existing entries kept, read back) and returns ``created.ports``.
+    Order of a real run: areas, then ports declared and read back, then mappings (a mapping
+    that crosses a region edge needs ports at both ends, board rule R2).
     A direction given in ``ports`` replaces the template defaults (``port``: area in and out;
     ``onset_pulse``: ``<name>_Onset`` out; ``ring_cpg``: ring + readouts out, ``drive`` in when
     it is a spec area; ``phase_window_gate``: gate out). With none declared the result warns
@@ -2341,8 +2347,8 @@ async def get_cortical_synapse_counts(area_id: str) -> dict[str, Any]:
 async def get_total_synapse_count(include_ipu: bool = False) -> dict[str, Any]:
     """Get the brain's total synapse count (sum of incoming synapses over all areas).
 
-    Counts come from each area's realized incoming synapse listing, not the drifting
-    properties counter. IPU areas are skipped unless ``include_ipu`` is true.
+    Counts come from each area's properties record (one cheap read per area, no
+    synapse listings). IPU areas are skipped unless ``include_ipu`` is true.
 
     Returns:
         ``total_incoming_synapses``, ``area_count``, ``per_area`` (name -> count)
@@ -2421,27 +2427,24 @@ async def get_agent_properties(agent_id: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def get_agent_device_registrations(agent_id: str) -> dict[str, Any]:
+async def get_agent_device_registrations(agent_id: str, full: bool = False) -> dict[str, Any]:
     """Get device registrations for an agent showing motor/sensor structure.
 
-    Critical for understanding:
-    - Motor types (ServoMotor, RotaryMotor)
-    - Control modes (absolute vs incremental)
-    - Group IDs and limb mappings
-    - Joint names and actuator details
-    - Expected OPU cortical area IDs
+    By default one entry per sensor or motor unit: ``unit`` (``sensor|motor/type/
+    cortical_unit_index``), ``name``, ``flags`` (frame change handling, positioning), ``coder``,
+    ``incremental_step_size_0_1`` when registered, and ``channels`` (index to name and physical
+    range). The reply stays under 20 KB and counts what it cuts. To compare two moments use
+    ``compare_device_registration_store``.
 
     Args:
         agent_id: Agent identifier (from get_registered_agents)
-
-    Returns:
-        Device registrations with input_units, output_units, and metadata.
-
-    For musculoskeletal bodies this payload can exceed a megabyte. Prefer
-    ``get_motor_group_summary`` or ``explain_cortical_area_naming``.
+        full: True returns the raw record with every device property. For musculoskeletal
+            bodies it can exceed a megabyte.
     """
     result = await feagi.get_agent_device_registrations(agent_id)
-    return result
+    if full or "error" in result:
+        return result
+    return summarize_registrations(result)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -2956,29 +2959,52 @@ async def expand_value_to_bins(
     brain_region_id: str,
     position: list[int],
     value_max: float = 1.0,
+    src_range: list[int] | None = None,
+    value_min: float = 0.0,
+    coding: str = "thermometer",
 ) -> dict[str, Any]:
     """Create a ``W x H x levels`` bin area driven by a one-layer value plane.
 
     Use when downstream areas must learn by neuron, not by potential: "obstacle nearer
     than X" from a Depth Map, or one neuron per class from a class map. The bins use a
     firing threshold that rises along Z, so bin ``z`` fires when the value is at least
-    ``(z + 0.5) * value_max / levels``: a cumulative (thermometer) code. For a class map use
-    ``levels = class_count``; class ``c`` then fires bins ``0..c``. For one-hot bins add an
-    inhibitory mapping from each bin to the bin below.
+    ``value_min + (z + 0.5) * (value_max - value_min) / levels``: a cumulative (thermometer)
+    code. For a class map use ``levels = class_count``; class ``c`` then fires bins ``0..c``.
+    For one bin per value use ``coding="one_hot"``: it adds a second area wired as the
+    two-area pattern (Thermo to OneHot, ``[*,*,*]->[?,?,?]`` +1 and ``[*,*,*]->[?,?,?-1]`` -1
+    at the same delay, so ``OneHot[z] = Thermo[z] - Thermo[z+1]``). Do not build the
+    inhibit-the-bin-below chain inside one area: it alternates by parity when the thermometer
+    is re-driven every burst.
 
     Args:
         src_area: Source value plane (base64), must be ``W x H x 1``.
         levels: Bin count (Z depth of the new area), 1..9999.
-        name: Name for the new area (function-based, e.g. ``Depth_Near_Bins``).
+        name: Name for the new area (function-based, e.g. ``Depth_Near_Bins``). With
+            ``one_hot`` the second area is ``<name>_OneHot``.
         brain_region_id: Functionally named parent circuit.
-        position: ``[x, y, z]`` anchor for the new area.
+        position: ``[x, y, z]`` anchor for the new area (the OneHot area sits above it).
         value_max: Largest value the plane carries (1.0 for class maps and depth planes).
+        src_range: ``[first, last]`` source x indices, inclusive. Bins only that slice of a
+            wide plane; the bin area's width equals ``last - first + 1``. Omit for the whole plane.
+        value_min: Smallest value the bins distinguish (default 0). Bins span
+            ``[value_min, value_max]``; set it to the band's low edge, otherwise bin 0 always
+            fires on a band such as ``[0.1, 1.0]``.
+        coding: ``"thermometer"`` (default) or ``"one_hot"``.
 
     Returns:
-        ``bins_area`` id, ``base_threshold``, ``threshold_increment_z``, and the coding note.
+        ``bins_area`` id (plus ``one_hot_area`` for one_hot), ``bins_dimensions``,
+        ``base_threshold``, ``threshold_increment_z``, and the coding note.
     """
     return await feagi.expand_value_to_bins(
-        src_area, levels, name, brain_region_id, position, value_max
+        src_area,
+        levels,
+        name,
+        brain_region_id,
+        position,
+        value_max,
+        src_range=src_range,
+        value_min=value_min,
+        coding=coding,
     )
 
 
@@ -3464,14 +3490,16 @@ async def get_region_circuit(
 async def get_region_io_blockers(area: str, region_id: str | None = None) -> dict[str, Any]:
     """Which mappings block designating an area as an input or output of its brain region.
 
-    Mirrors FEAGI's region IO designation rule (read-only; nothing is changed): an area cannot
-    be designated a region input while it has an outgoing mapping to an area outside its region,
-    and cannot be designated an output while it has an incoming mapping from outside. "Its
-    region" is the region that lists the area directly (nested child regions do not count).
-    Returns ``can_be_input`` / ``can_be_output``, the blocking mappings (the other area, its
-    name and region) under ``blocks_input.outgoing_to_outside`` and
-    ``blocks_output.incoming_from_outside``, and whether the area is already designated. Remove
-    or move the listed mappings (or route them through a port) before designating.
+    Board model rule R2 (read-only; nothing is changed): a mapping crosses a region edge only
+    from an output port to an input port, at every edge up to the lowest common ancestor. A
+    port is an area directly on the region and listed in its designated list, or an exported
+    port (listed by the region while a direct child region lists it on the same side). Child
+    regions' internal areas are never reachable from outside.
+    Returns ``can_be_input`` / ``can_be_output`` (False while the area has crossing outgoing /
+    incoming mappings: ``blocks_input.outgoing_to_outside``,
+    ``blocks_output.incoming_from_outside``),
+    whether it is already designated, and ``violations``: every crossing of its mappings where an
+    endpoint is not a port (region id and the side needed). Designate the ports or move the mapping.
 
     Args:
         area: Area id or name
@@ -4140,8 +4168,18 @@ async def diagnose_feagi_runtime() -> dict[str, Any]:
 @mcp.tool(annotations=READ_ONLY)
 async def compare_device_registration_store(
     agent_name: str | None = None,
+    save_as: str | None = None,
+    compare_to: str | None = None,
 ) -> dict[str, Any]:
-    """Compare session vs descriptor device-registration stores (compact).
+    """Compare device registrations: session vs descriptor store, or now vs a saved moment.
+
+    To see what a change did to the registered sensors and motors, call with
+    ``save_as="before"``, make the change, then call with ``compare_to="before"``. The reply
+    lists only agents, units and channels added, removed or changed (``same`` true when none),
+    matched by agent name, unit index and channel, so list order and a new ``agent_id`` after a
+    restart are not differences. It covers session registrations, not the descriptor store or
+    cortical areas. ``save_as`` writes one local file (replacing that label); nothing in FEAGI
+    changes. Without either argument the tool compares the two stores, as follows.
 
     FEAGI auto-create prefers **descriptor** registrations over the live session.
     ``list_agent_capabilities_all`` / ``get_agent_device_registrations`` only
@@ -4154,9 +4192,26 @@ async def compare_device_registration_store(
     JSON.
 
     Args:
-        agent_name: Optional exact agent name filter (e.g. ``Lite6``).
+        agent_name: Optional exact agent name filter. A snapshot saved with it compares only
+            that agent.
+        save_as: Label (``[A-Za-z0-9_.-]``) to save the current registrations under.
+        compare_to: Label of a saved snapshot to compare the current registrations with.
     """
-    return await feagi.compare_device_registration_store(agent_name)
+    if save_as is None and compare_to is None:
+        return await feagi.compare_device_registration_store(agent_name)
+    capabilities = await feagi.list_agent_capabilities_all(include_device_registrations=True)
+    if "error" in capabilities and not any(
+        isinstance(v, dict) and "agent_name" in v for v in capabilities.values()
+    ):
+        return capabilities
+    return registration_diff.run(
+        capabilities,
+        collect_device_registrations,
+        agent_name=agent_name.strip() or None if agent_name else None,
+        save_as=save_as,
+        compare_to=compare_to,
+        feagi=f"{config.host}:{config.port}",
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -4244,6 +4299,16 @@ async def pause_burst_engine() -> dict[str, Any]:
 async def resume_burst_engine() -> dict[str, Any]:
     """Resume the burst engine after a hold (`POST /v1/burst_engine/resume`)."""
     return await feagi.resume_burst_engine()
+
+
+@mcp.tool()
+async def step_burst_engine(n: int = 1) -> dict[str, Any]:
+    """Run ``n`` bursts while the engine is held (`POST /v1/burst_engine/step`).
+
+    Hold first with ``pause_burst_engine``. Returns once the last burst's motor
+    output is published, as ``{burst_count}``. Errors if not held or ``n`` < 1.
+    """
+    return await feagi.step_burst_engine(n)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -4814,29 +4879,45 @@ async def build_reflex_mapping(
 @mcp.tool()
 async def auto_polarity_probe(
     opu_id: str,
-    sensor_id: str,
-    columns: list[int] | None = None,
+    sensor_id: str | None = None,
+    columns: list[int] | str | None = None,
     intensity_z: int = 5,
     repeats: int = 3,
     settle_ms: int = 400,
     include_mujoco_physics: bool = False,
     controller_id: str = "mujoco",
+    readout: str = "sensor",
+    bursts: int = 5,
+    min_rise: float = 1e-3,
+    detail_path: str | None = None,
+    agent_id: str | None = None,
+    max_listed: int = 25,
+    rest_ms: int = 200,
 ) -> dict[str, Any]:
-    """Empirically discover OPU column -> sensor direction by force-firing each column.
+    """Empirically check what each OPU channel drives: sensor direction or actuator command.
 
-    For each column ``x`` in ``columns`` (default ``[0, 1]``): force-fire
-    ``(x, 0, intensity_z)``, wait ``settle_ms``, snapshot the sensor, and report the
-    weighted-z centroid shift. The result is an inferred direction map you can use
-    to wire your reflex morphology without manually decoding the embodiment's
-    motor convention.
+    ``readout="sensor"`` (default): for each column ``x`` in ``columns`` (default ``[0, 1]``)
+    force-fire ``(x, 0, intensity_z)``, wait ``settle_ms``, snapshot ``sensor_id`` (required),
+    and report the weighted-z centroid shift as an inferred direction map. Set
+    ``include_mujoco_physics=True`` to append MuJoCo ``embodiment_get_physics_state`` samples.
 
-    Set ``include_mujoco_physics=True`` to append MuJoCo
-    ``embodiment_get_physics_state`` samples (actuator ``ctrl`` / joint ``qpos``)
-    per column so a ``no_change`` in FEAGI’s sensor frame can be compared to
-    ground truth from the simulator’s introspection server (requires
-    auto-discovered or reachable controller URL).
+    ``readout="actuators"``: the motor channel check. ``columns`` is ``"all"`` (every channel of
+    the output area; also the default here) or a list. For each channel it reads the MuJoCo
+    controller's per-actuator command (``measure`` with ``actuators: true``), force-fires that
+    one channel at ``intensity_z`` for exactly ``bursts`` bursts (a FEAGI-side stimulus
+    schedule, as ``hold_stimulus``), waits ``settle_ms``, reads again, and records which
+    actuator's command rose most. The expected actuator is the channel's ``actuator_name`` (else
+    ``channel_name`` / ``friendly_name``) in the registered unit that owns the area, read
+    server-side and never returned. The reply is compact: ``ok_count``, ``mismatches`` (top
+    responder is not the expected actuator, capped at ``max_listed``), ``dead_channels`` (no
+    actuator rose by ``min_rise``, in controller command units), ``unchecked_count`` (no
+    expected name) and ``failed_channels``. ``detail_path`` writes the full channel x actuator
+    matrix as JSON. ``rest_ms`` waits before each channel's baseline read. A command the
+    controller holds after the stimulus ends can hide a later channel that drives the same
+    actuator (reported dead): re-probe dead channels alone.
 
-    Requires the embodiment agent to be subscribed to motor output for ``opu_id``.
+    Requires the embodiment agent to be subscribed to motor output for ``opu_id`` and, for
+    ``readout="actuators"``, a controller pack whose ``measure`` supports ``actuators``.
     """
     return await feagi.auto_polarity_probe(
         opu_id=opu_id,
@@ -4847,6 +4928,13 @@ async def auto_polarity_probe(
         settle_ms=settle_ms,
         include_mujoco_physics=include_mujoco_physics,
         controller_id=controller_id,
+        readout=readout,
+        bursts=bursts,
+        min_rise=min_rise,
+        detail_path=detail_path,
+        agent_id=agent_id,
+        max_listed=max_listed,
+        rest_ms=rest_ms,
     )
 
 
@@ -5687,11 +5775,24 @@ async def configure_mujoco_scene(
     - ``set_cartesian_safety_boundary``: ``enabled``, ``workspace_min_mm``,
       ``workspace_max_mm`` (each ``[x, y, z]`` mm), optional ``center_approach_mm_s``.
     - ``apply_scene_objects``: ``objects`` list of ``{id, shape, size_mm,
-      position_mm, rgba, dynamic, mass_g, friction}``. ``shape`` is sphere, box, or capsule.
+      position_mm, rgba, dynamic, mass_g, friction, quat}``. Every ``id`` (feeders too) uses
+      lowercase letters, numbers and underscores, starting with a letter, or the call is
+      refused. ``shape`` is sphere, box, capsule,
+      bin, or conveyor; a feeder entry has ``kind: "feeder"`` instead.
       ``size_mm`` is ``[radius]`` for a sphere, ``[radius, half_length]`` for a
       capsule, or three half-extents for a box (short lists are padded to three).
+      For a bin ``size_mm`` is the FULL outer ``[width_x, depth_y, height_z]`` in mm
+      (each >= 20): open top, 4 mm walls and floor, origin at the box centre.
+      A conveyor (``shape: "conveyor"``) has ``length_mm``, ``width_mm``,
+      ``height_from_floor_mm``, ``position_mm`` ``[x, y]``, ``direction``
+      (``+x``/``-x``/``+y``/``-y``) and ``speed_mm_s`` instead of ``size_mm``. A feeder
+      (``kind: "feeder"``, no ``shape`` needed for the default box) has ``position_mm``,
+      ``interval_s``, ``pool_size`` and the pooled object's ``shape``, ``size_mm``,
+      ``mass_g``, ``rgba``, ``friction``. Both pass through unchanged; the controller
+      validates them. Task-environment experiments refuse scene items.
       ``mass_g`` is weight in grams for dynamic objects.
       ``friction`` is optional ``[sliding, torsional, rolling]``.
+      ``quat`` is optional world orientation ``[w, x, y, z]`` (omitted = identity).
     - ``apply_scene_cameras``: ``disabled_model_camera_names``, ``added_cameras``
       with ``id``, ``position_mm``, ``fovy_deg``, ``aim_at_safety_zone``,
       ``orientation_yaw_deg``, ``orientation_pitch_deg``, ``orientation_roll_deg``,
@@ -5729,25 +5830,50 @@ async def configure_mujoco_scene(
 @mcp.tool()
 async def add_mujoco_scene_object(
     object_id: str,
-    shape: str,
-    size_mm: list[float],
-    position_mm: list[float],
-    dynamic: bool,
+    shape: str | None = None,
+    size_mm: list[float] | None = None,
+    position_mm: list[float] | None = None,
+    dynamic: bool = False,
     mass_g: float | None = None,
     rgba: list[float] | None = None,
     friction: list[float] | None = None,
+    quat: list[float] | None = None,
     controller_id: str = "mujoco",
+    kind: str = "object",
+    length_mm: float | None = None,
+    width_mm: float | None = None,
+    height_from_floor_mm: float | None = None,
+    direction: str | None = None,
+    speed_mm_s: float | None = None,
+    interval_s: float | None = None,
+    pool_size: int | None = None,
 ) -> dict[str, Any]:
-    """Add one primitive to the running MuJoCo scene without removing the others.
+    """Add one primitive, conveyor or feeder to the running MuJoCo scene, keeping the others.
 
     ``position_mm`` is ``[x, y, z]`` in millimeters. ``shape`` is ``sphere``,
-    ``box``, or ``capsule``. ``size_mm`` is ``[radius]`` for a sphere,
+    ``box``, ``capsule``, or ``bin``. ``size_mm`` is ``[radius]`` for a sphere,
     ``[radius, half_length]`` for a capsule, or three half-extents for a box, in mm.
+    For a ``bin`` it is the full outer ``[width_x, depth_y, height_z]`` in mm: open
+    top, 4 mm walls and floor.
     A weight means ``dynamic=true`` and ``mass_g`` in grams. Optional ``friction``
     is ``[sliding, torsional, rolling]``; omit it to keep MuJoCo's default contact.
+    Optional ``quat`` is the world orientation ``[w, x, y, z]``; omit it for identity.
+    ``object_id`` uses lowercase letters, numbers and underscores, starting with a letter
+    (``belt_a``, not ``beltA``); anything else is refused with a suggested name.
     Reusing ``object_id`` replaces that object. ``rgba`` colours only objects added with
     these tools; bodies from the model file can be given a solid colour with
     ``apply_body_appearance`` (textures cannot be changed).
+
+    ``shape="conveyor"`` adds a belt (independent of every other item): ``length_mm`` 100-5000,
+    ``width_mm`` 20-2000, ``height_from_floor_mm`` 20-2000 (top of the frame above the floor),
+    ``position_mm`` ``[x, y]`` (centre; z comes from the floor), ``direction`` ``+x``/``-x``/
+    ``+y``/``-y`` (default ``+x``), ``speed_mm_s`` 0-500 (default 50). Do not pass ``size_mm``,
+    ``dynamic``, ``mass_g`` or ``quat``. ``kind="feeder"`` adds a release point (independent of
+    belts; chain them by placing a feeder over a belt): ``position_mm`` ``[x, y, z]``,
+    ``interval_s`` 0.5-60 (default 3), ``pool_size`` 1-50 (default 10), and the pooled object
+    ``shape`` (sphere, box, capsule; default box), ``size_mm`` (default ``[25, 25, 25]``),
+    ``mass_g`` (default 50), ``rgba``, ``friction``. The pool is used up, then releasing stops.
+    Task-environment experiments refuse scene items.
     """
     try:
         scene_object = scene_object_payload(
@@ -5759,6 +5885,15 @@ async def add_mujoco_scene_object(
             mass_g=mass_g,
             rgba=rgba,
             friction=friction,
+            quat=quat,
+            kind=kind,
+            length_mm=length_mm,
+            width_mm=width_mm,
+            height_from_floor_mm=height_from_floor_mm,
+            direction=direction,
+            speed_mm_s=speed_mm_s,
+            interval_s=interval_s,
+            pool_size=pool_size,
         )
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-11
+
+### Added
+- **compare_device_registration_store**: `save_as` and `compare_to` compare the registered sensors and motors with a saved moment and return only what was added, removed or changed, matched by agent name, unit index and channel (list order and a new `agent_id` are not differences). The reply stays under 20 KB and counts what it leaves out; without the new arguments the tool is unchanged.
+- **add_mujoco_scene_object** / **configure_mujoco_scene**: the `conveyor` shape (`length_mm`, `width_mm`, `height_from_floor_mm`, `position_mm` X/Y, `direction`, `speed_mm_s`) and the `feeder` item (`kind="feeder"`, `position_mm`, `interval_s`, `pool_size`, pooled object `shape`/`size_mm`/`mass_g`/`rgba`/`friction`). Fields and ranges mirror the simulator controller and are refused with a message naming the field; fields a kind does not use are refused. `shape`, `size_mm`, `position_mm` and `dynamic` are now optional arguments (checked per kind); plain-object documents are unchanged.
+
+### Changed
+- **Dependencies**: pin `feagi-core==2.6.29` (Python SDK; Brain Visualizer `2.16.0`, `feagi-rust-py-libs==0.0.134`).
+- **get_agent_device_registrations**: the default reply is one entry per sensor or motor unit (number, name, coding, channel names and ranges), under 20 KB; `full=true` returns the raw record as before. One 31-channel agent's raw record was 24.9 KB.
+
+### Fixed
+- **configure_mujoco_scene** (`apply_scene_objects`): size padding is chosen per item kind and no longer assumes every item has a `size_mm` (a conveyor has none). Listing 50 feeders and conveyors is 13.0 KB.
+
 ## [0.1.16] - 2026-12-03
 
 ### Changed

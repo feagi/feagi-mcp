@@ -410,6 +410,33 @@ class TestBurstEngineControl:
         assert resume["message"] == "Resumed"
         assert mock_client._client.post.call_args.args[0].endswith("/v1/burst_engine/resume")
 
+    @pytest.mark.asyncio
+    async def test_step_burst_engine_ok(self, mock_client):
+        mock_client._client.post.return_value = _ok({"burst_count": 42, "x": 1})
+        r = await mock_client.step_burst_engine(3)
+        assert r == {"burst_count": 42}
+        call = mock_client._client.post.call_args
+        assert call.args[0].endswith("/v1/burst_engine/step")
+        assert call.kwargs["json"] == {"n": 3}
+        assert len(json.dumps(r)) < 1024
+
+    @pytest.mark.asyncio
+    async def test_step_burst_engine_409(self, mock_client):
+        resp = MagicMock()
+        resp.status_code = 409
+        resp.text = "raw server body"
+        mock_client._client.post.return_value = resp
+        r = await mock_client.step_burst_engine(1)
+        assert r["error"] == "not_held"
+        assert "pause_burst_engine" in r["message"]
+        assert "raw server body" not in str(r)
+
+    @pytest.mark.asyncio
+    async def test_step_burst_engine_rejects_zero(self, mock_client):
+        r = await mock_client.step_burst_engine(0)
+        assert r["error"] == "invalid_n"
+        mock_client._client.post.assert_not_called()
+
 
 def test_confirm_frequency_change_marks_the_return_as_final():
     from feagi_mcp.server import confirm_frequency_change

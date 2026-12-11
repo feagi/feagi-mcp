@@ -1631,7 +1631,8 @@ def expand_spec(
                 parameters = morph.get("parameters")
                 if not isinstance(parameters, dict):
                     raise SpecError(
-                        f"morphology '{name}' rejected: morphology_parameters must be an object"
+                        f"morphology '{name}' rejected: each morphologies entry is "
+                        f"{{name, type, parameters}}; 'parameters' must be an object"
                     )
                 plan.add_morphology(name, str(morph.get("type")), parameters)
             except (SpecError, AttributeError, TypeError) as exc:
@@ -2383,6 +2384,10 @@ async def _run_plan(
                 "failed": {"step": f"delete_cortical_mapping {src} -> {dst}", "detail": res},
             }
         created["deleted_mappings"].append({"src": src, "dst": dst})
+    # Ports first: a mapping that crosses a region edge is only accepted between ports (R2).
+    failed = await _declare_ports(client, plan, ids, region_id, created)
+    if failed:
+        return {"created": created, "failed": failed}
     for mp in plan.mappings.values():
         src_id, dst_id = ids[mp["src"]], ids[mp["dst"]]
         rules = list(mp["rules"])
@@ -2441,9 +2446,6 @@ async def _run_plan(
                 return {"created": created, "failed": {"step": frozen_step, "detail": read}}
             created["frozen_mappings"].append({"src": mp["src"], "dst": mp["dst"]})
         created["mappings"].append({"src": mp["src"], "dst": mp["dst"], "rules": len(mp["rules"])})
-    failed = await _declare_ports(client, plan, ids, region_id, created)
-    if failed:
-        return {"created": created, "failed": failed}
     verification = await _verify(client, plan, ids, edge_synapse_counts)
     return {"created": created, "failed": None, "verification": verification}
 

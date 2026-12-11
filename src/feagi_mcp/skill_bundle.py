@@ -218,6 +218,7 @@ TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
         "control_burst_engine",
         "pause_burst_engine",
         "resume_burst_engine",
+        "step_burst_engine",
         "set_burst_engine_frequency",
     ),
     "Agents and embodiment": (

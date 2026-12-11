@@ -47,18 +47,33 @@ class Http:
         self.omit_list = omit_list
         self.posts: list[tuple[str, dict[str, Any]]] = []
         self.deletes: list[str] = []
+        self.delete_params: dict[str, Any] | None = None
         self.counter = 0
 
-    async def get(self, url: str) -> Resp:
+    async def get(self, url: str, params: dict[str, Any] | None = None) -> Resp:
         if url.endswith("/burst_counter"):
             self.counter += 1
             return Resp(self.counter)
         if url.endswith("/burst_engine/config"):
             return Resp({"burst_interval_seconds": 0.001})
+        if url.endswith("/burst_engine/fire_history"):
+            areas = str((params or {}).get("areas") or "")
+            window = int((params or {}).get("bursts") or 1)
+            return Resp(
+                {
+                    "current_burst": self.counter + 1,
+                    "areas": {
+                        area: {"name": area, "window": window, "frames": []}
+                        for area in areas.split(",")
+                        if area
+                    },
+                }
+            )
         raise AssertionError(url)
 
-    async def delete(self, url: str) -> Resp:
+    async def delete(self, url: str, params: dict[str, Any] | None = None) -> Resp:
         self.deletes.append(url)
+        self.delete_params = params
         return Resp({"schedule_id": 7, "cancelled": True})
 
     async def post(self, url: str, json: dict[str, Any]) -> Resp:

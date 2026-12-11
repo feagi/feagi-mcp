@@ -146,6 +146,93 @@ def direct_region_of(regions: dict[str, Any], area_id: str) -> str | None:
     return None
 
 
+def region_is_within(regions: dict[str, Any], inner: str | None, outer: str) -> bool:
+    """True when ``inner`` is ``outer`` or a descendant of it (parent links, any depth).
+
+    Mirrors feagi-core ``region_is_within``. ``None`` (an area in no region) is never within.
+    """
+    seen: set[str] = set()
+    cur = inner
+    while cur is not None and cur not in seen:
+        if cur == outer:
+            return True
+        seen.add(cur)
+        entry = regions.get(cur)
+        parent = entry.get("parent_region_id") if isinstance(entry, dict) else None
+        cur = parent if isinstance(parent, str) and parent else None
+    return False
+
+
+def area_outside_region(regions: dict[str, Any], area_id: str, region: str) -> bool:
+    """True when ``area_id`` is in no region or in one that is not ``region`` or a descendant."""
+    return not region_is_within(regions, direct_region_of(regions, area_id), region)
+
+
+def region_chain(regions: dict[str, Any], start: str | None) -> list[str]:
+    """``start`` and its ancestors, innermost first (parent links; cycles cut)."""
+    out: list[str] = []
+    cur = start
+    while cur is not None and cur not in out:
+        out.append(cur)
+        entry = regions.get(cur)
+        parent = entry.get("parent_region_id") if isinstance(entry, dict) else None
+        cur = parent if isinstance(parent, str) and parent else None
+    return out
+
+
+def is_region_port(
+    regions: dict[str, Any],
+    region: str,
+    area_id: str,
+    side: str,
+    via_child: str | None = None,
+) -> bool:
+    """True when ``area_id`` is a port of ``region`` on ``side`` ("inputs" or "outputs").
+
+    Board model R1/R3: a port is an area directly on the region listed in its designated list,
+    or an exported port: listed in the region's own list while the direct child region
+    ``via_child`` (the one on the crossing path) lists it on the same side.
+    """
+    entry = regions.get(region)
+    if not isinstance(entry, dict) or area_id not in _string_list(entry, f"designated_{side}"):
+        return False
+    if area_id in _string_list(entry, "areas"):
+        return True
+    return (
+        via_child is not None
+        and via_child in _string_list(entry, "regions")
+        and is_region_port(regions, via_child, area_id, side, None)
+    )
+
+
+def crossing_violations(regions: dict[str, Any], src: str, dst: str) -> list[dict[str, Any]]:
+    """R2 violations of one mapping ``src -> dst``: each crossed edge whose endpoint is no port.
+
+    The source must be an output port of every region it leaves (direct, or exported by each
+    parent), the destination an input port of every region it enters, up to the lowest common
+    ancestor. Areas in no region are outside every region.
+    """
+    chain_s = region_chain(regions, direct_region_of(regions, src))
+    chain_d = region_chain(regions, direct_region_of(regions, dst))
+    lca = next((r for r in chain_s if r in chain_d), None)
+    out: list[dict[str, Any]] = []
+    leaving = chain_s[: chain_s.index(lca)] if lca in chain_s else chain_s
+    entering = chain_d[: chain_d.index(lca)] if lca in chain_d else chain_d
+    for idx, rid in enumerate(leaving):
+        child = leaving[idx - 1] if idx else None
+        if not is_region_port(regions, rid, src, "outputs", child):
+            out.append(
+                {"src": src, "dst": dst, "region_id": rid, "needs": "output_port", "area_id": src}
+            )
+    for idx, rid in enumerate(entering):
+        child = entering[idx - 1] if idx else None
+        if not is_region_port(regions, rid, dst, "inputs", child):
+            out.append(
+                {"src": src, "dst": dst, "region_id": rid, "needs": "input_port", "area_id": dst}
+            )
+    return out
+
+
 def region_io_blockers(
     regions: dict[str, Any],
     cortical_map: dict[str, Any],
@@ -153,13 +240,17 @@ def region_io_blockers(
     area_id: str,
     region_id: str | None = None,
 ) -> dict[str, Any]:
-    """Which mappings block designating ``area_id`` as an input or an output of its region.
+    """Which mappings cross the region edge of ``area_id``, and which crossings break R2.
 
-    Mirrors feagi-core ``region_io_designation.rs`` (read-only): an area cannot be designated
-    a region *input* while it has an outgoing mapping to an area in another region (or in no
-    region), and cannot be designated an *output* while it has an incoming mapping from an
-    area in another region (or in no region). "Its region" is the region whose own ``areas``
-    list holds the area. When ``region_id`` is given it must be that region.
+    Board model rule R2: a mapping leaves a region only from an output port of it and enters
+    one only at an input port, at every edge between the endpoints and their lowest common
+    ancestor; ports are areas directly on the region, or exported from a direct child.
+    ``blocks_input`` lists the area's outgoing crossing mappings (``outgoing_to_outside``) and
+    ``blocks_output`` its incoming ones (``incoming_from_outside``); ``can_be_input`` /
+    ``can_be_output`` are True when there are none. ``violations`` lists every crossing of the
+    area's mappings that currently breaks R2 (either endpoint not a port), with the region and
+    the port side needed. Descendant regions are not inside: their internal areas are reached
+    only through their ports. When ``region_id`` is given it must be the area's own region.
     """
     region = direct_region_of(regions, area_id)
     if region is None:
@@ -185,11 +276,17 @@ def region_io_blockers(
 
     outgoing: list[dict[str, Any]] = []
     incoming: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
     for src, dst in mapping_edges(cortical_map):
-        if src == area_id and direct_region_of(regions, dst) != region:
+        if area_id not in (src, dst):
+            continue
+        found = crossing_violations(regions, src, dst)
+        crosses = direct_region_of(regions, src) != direct_region_of(regions, dst)
+        if src == area_id and crosses:
             outgoing.append(row(dst))
-        if dst == area_id and direct_region_of(regions, src) != region:
+        if dst == area_id and crosses:
             incoming.append(row(src))
+        violations.extend(found)
     entry = regions[region]
     return {
         "area_id": area_id,
@@ -203,6 +300,8 @@ def region_io_blockers(
         "can_be_output": not incoming,
         "blocks_input": {"outgoing_to_outside": outgoing},
         "blocks_output": {"incoming_from_outside": incoming},
-        "rule": "input is blocked by a mapping to another region; output is blocked by a "
-        "mapping from another region (feagi-core region_io_designation.rs)",
+        "violations": violations,
+        "rule": "R2: a mapping crosses a region edge only from an output port to an input "
+        "port (ports are areas on the region or exported from a direct child); internal areas "
+        "of a child region are never reachable from outside",
     }

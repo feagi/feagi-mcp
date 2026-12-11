@@ -435,7 +435,7 @@ async def test_execute_plan_creates_in_order_and_verifies() -> None:
     assert out["created"]["region_id"] == "region-1"
     assert out["created"]["areas"] == {"S_Onset": "id_S_Onset", "S_Delay": "id_S_Delay"}
     order = [k for k, _ in brain.log]
-    assert order == ["region", "area", "area", "mapping", "mapping", "mapping", "region_update"]
+    assert order == ["region", "area", "area", "region_update", "mapping", "mapping", "mapping"]
     assert brain.designated == {"designated_outputs": ["id_S_Onset"]}
     assert out["created"]["ports"] == {"inputs": [], "outputs": ["S_Onset"]}
     ver = out["verification"]
@@ -2161,3 +2161,25 @@ async def test_default_dry_run_reply_stays_under_budget_and_lists_errors() -> No
     assert isinstance(verbose["calls"], list) and verbose["calls"]
     assert _reply_bytes(verbose) > _DRY_RUN_REPLY_BUDGET_BYTES
     assert any(call["call"] == "update_cortical_mapping" for call in verbose["calls"])
+
+
+async def test_ports_declared_before_any_mapping() -> None:
+    spec = {
+        "region": REGION,
+        "areas": [
+            {"name": "In", "dimensions": [1, 1, 2], "position": [0, 0, 0]},
+            {"name": "Out", "dimensions": [1, 1, 2], "position": [1, 0, 0]},
+        ],
+        "mappings": [{"src": "In", "dst": "Out", "rules": [{"morphology_id": "projector"}]}],
+        "ports": {"inputs": ["In"], "outputs": ["Out"]},
+    }
+    _, plan = expand_spec(spec)
+    brain = FakeBrain()
+    out = await execute_plan(brain, plan)
+    assert out["failed"] is None
+    kinds = [k for k, _ in brain.log]
+    assert kinds.index("region_update") < kinds.index("mapping")
+    assert brain.designated == {
+        "designated_inputs": ["id_In"],
+        "designated_outputs": ["id_Out"],
+    }

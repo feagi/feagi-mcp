@@ -1,6 +1,6 @@
 {
  "format": "nrs.port_fit_datasheet_fixture/1",
- "note": "Shared fixture for the optional port fit fields body_role, size_rule and precision, checked identically by the datasheet validators in feagi-mcp, nrs-composer and feagi-desktop. Each case is a datasheet author document. A per_role size rule over joints_used or joints_required needs a non-empty body set of that name. An out port with a per_role size rule and no body is a motor-driving block and is refused with the publish message. valid=false means a validator must refuse it with an error whose path or text contains error_path. Single home: nrs-embodiments/schemas; byte-equal copies in the three repos.",
+ "note": "Shared fixture for the optional port fit fields body_role, size_rule (with order) and precision, and the author port fields port_set, side and required, checked identically by the datasheet validators in feagi-mcp, nrs-composer and feagi-desktop. Each case is a datasheet author document. A per_role size rule over joints_used or joints_required needs a non-empty body set of that name. An out port with a per_role size rule and no body is a motor-driving block and is refused with the publish message. valid=false means a validator must refuse it with an error whose path or text contains error_path. Single home: nrs-embodiments/schemas; byte-equal copies in the three repos. port_set must name an id, version and port in schemas/port-sets.json, and a port_set's drives must equal body_role when both are present; side is left or right (the vocabulary's segment sides). Adapter endpoint table (review 12): the optional top-level adapter object {stamp:{robot_model,mode sim|physical,controller_pack_version}, endpoints:[{io_id,dims,channels:[{channel,joint}]}]}; io_id is the base64 cortical id with the unit-index bytes 6-7 zeroed (always ends AAA=), at most 16 endpoints and 64 channels each, channel and joint unique within an endpoint, unknown keys refused.",
  "cases": [
   {
    "name": "valid_no_fit_fields_unchanged",
@@ -1060,6 +1060,1768 @@
    },
    "valid": false,
    "error_path": "ports[0].dir"
+  },
+  {
+   "name": "valid_port_set_arm_move",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "arm_joints",
+      "port_set": {
+       "id": "arm_ports",
+       "version": 1,
+       "port": "move"
+      },
+      "side": "left",
+      "required": true
+     }
+    ]
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_port_set_hand_fingers",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "hand_joints",
+      "port_set": {
+       "id": "hand_ports",
+       "version": 1,
+       "port": "fingers"
+      },
+      "side": "right",
+      "required": true
+     }
+    ]
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_port_set_grasp_role_optional",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "gripper.jaw_close",
+      "port_set": {
+       "id": "grasp_ports",
+       "version": 1,
+       "port": "grip"
+      },
+      "required": false
+     }
+    ]
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_port_set_without_body_role",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": {
+       "id": "arm_ports",
+       "version": 1,
+       "port": "move"
+      }
+     }
+    ]
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_side_and_required_alone",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "side": "right",
+      "required": false
+     }
+    ]
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_null_new_fields",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": null,
+      "side": null,
+      "required": null
+     }
+    ]
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_size_rule_order_joints_used",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "arm_joints",
+      "port_set": {
+       "id": "arm_ports",
+       "version": 1,
+       "port": "move"
+      },
+      "size_rule": {
+       "x": {
+        "per_role": "joints_used",
+        "cells_each": 2,
+        "order": "joints_used"
+       },
+       "y": 1,
+       "z": 1
+      }
+     }
+    ],
+    "body": {
+     "format": "nrs.body/1",
+     "roles_version": "1.0",
+     "family": "serial_arm",
+     "joints_used": [
+      "arm.elbow_bend"
+     ],
+     "joints_required": [
+      "arm.elbow_bend"
+     ]
+    }
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_size_rule_order_joints_required",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "arm_joints",
+      "size_rule": {
+       "x": 1,
+       "y": {
+        "per_role": "joints_required",
+        "cells_each": 2,
+        "order": "joints_used"
+       },
+       "z": 1
+      }
+     }
+    ],
+    "body": {
+     "format": "nrs.body/1",
+     "roles_version": "1.0",
+     "family": "serial_arm",
+     "joints_used": [
+      "arm.elbow_bend"
+     ],
+     "joints_required": [
+      "arm.elbow_bend"
+     ]
+    }
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "invalid_port_set_unknown_set",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": {
+       "id": "leg_ports",
+       "version": 1,
+       "port": "move"
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].port_set.id"
+  },
+  {
+   "name": "invalid_port_set_id_not_text",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": {
+       "id": 7,
+       "version": 1,
+       "port": "move"
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].port_set.id"
+  },
+  {
+   "name": "invalid_port_set_wrong_version",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": {
+       "id": "arm_ports",
+       "version": 2,
+       "port": "move"
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].port_set.version"
+  },
+  {
+   "name": "invalid_port_set_version_not_whole",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": {
+       "id": "arm_ports",
+       "version": "1",
+       "port": "move"
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].port_set.version"
+  },
+  {
+   "name": "invalid_port_set_unknown_port",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": {
+       "id": "arm_ports",
+       "version": 1,
+       "port": "fingers"
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].port_set.port"
+  },
+  {
+   "name": "invalid_port_set_not_object",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": "arm_ports"
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].port_set"
+  },
+  {
+   "name": "invalid_port_set_extra_key",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "port_set": {
+       "id": "arm_ports",
+       "version": 1,
+       "port": "move",
+       "units": "deg"
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].port_set.units"
+  },
+  {
+   "name": "invalid_port_set_role_mismatch",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "arm.elbow_bend",
+      "port_set": {
+       "id": "arm_ports",
+       "version": 1,
+       "port": "move"
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].body_role"
+  },
+  {
+   "name": "invalid_port_set_role_set_mismatch",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "hand_joints",
+      "port_set": {
+       "id": "arm_ports",
+       "version": 1,
+       "port": "move"
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].body_role"
+  },
+  {
+   "name": "invalid_side_any",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "side": "any"
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].side"
+  },
+  {
+   "name": "invalid_side_not_text",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "side": 1
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].side"
+  },
+  {
+   "name": "invalid_required_not_bool",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "required": "yes"
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].required"
+  },
+  {
+   "name": "invalid_size_rule_order_unknown",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "arm_joints",
+      "size_rule": {
+       "x": {
+        "per_role": "joints_used",
+        "cells_each": 2,
+        "order": "alphabetical"
+       },
+       "y": 1,
+       "z": 1
+      }
+     }
+    ],
+    "body": {
+     "format": "nrs.body/1",
+     "roles_version": "1.0",
+     "family": "serial_arm",
+     "joints_used": [
+      "arm.elbow_bend"
+     ],
+     "joints_required": [
+      "arm.elbow_bend"
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "ports[0].size_rule.x.order"
+  },
+  {
+   "name": "invalid_size_rule_order_with_gripper",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in",
+      "body_role": "arm_joints",
+      "size_rule": {
+       "x": 1,
+       "y": 1,
+       "z": {
+        "per_role": "gripper",
+        "cells_each": 1,
+        "order": "joints_used"
+       }
+      }
+     }
+    ]
+   },
+   "valid": false,
+   "error_path": "ports[0].size_rule.z.order"
+  },
+  {
+   "name": "valid_adapter_one_endpoint",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_adapter_two_endpoints_physical",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "physical",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "aXN2aQAAAAA=",
+       "dims": [
+        2,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 4,
+         "joint": "j2"
+        },
+        {
+         "channel": 1,
+         "joint": "j1"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_adapter_permuted_channels",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 2,
+         "joint": "j1"
+        },
+        {
+         "channel": 0,
+         "joint": "j2"
+        },
+        {
+         "channel": 1,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "valid_adapter_null",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": null
+   },
+   "valid": true,
+   "error_path": null
+  },
+  {
+   "name": "invalid_adapter_not_object",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": [
+     "x"
+    ]
+   },
+   "valid": false,
+   "error_path": "adapter"
+  },
+  {
+   "name": "invalid_adapter_unknown_key",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ],
+     "role": "arm"
+    }
+   },
+   "valid": false,
+   "error_path": "adapter"
+  },
+  {
+   "name": "invalid_adapter_no_endpoints_key",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     }
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints"
+  },
+  {
+   "name": "invalid_adapter_empty_endpoints",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": []
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints"
+  },
+  {
+   "name": "invalid_adapter_no_stamp",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.stamp"
+  },
+  {
+   "name": "invalid_adapter_stamp_mode",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "real",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.stamp.mode"
+  },
+  {
+   "name": "invalid_adapter_stamp_missing_model",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.stamp.robot_model"
+  },
+  {
+   "name": "invalid_adapter_stamp_unknown_key",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0",
+      "serial": "x"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.stamp"
+  },
+  {
+   "name": "invalid_adapter_unmasked_io_id",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAE=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].io_id"
+  },
+  {
+   "name": "invalid_adapter_io_id_not_base64",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "not an id",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].io_id"
+  },
+  {
+   "name": "invalid_adapter_dims_two",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].dims"
+  },
+  {
+   "name": "invalid_adapter_dims_zero",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        0,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].dims"
+  },
+  {
+   "name": "invalid_adapter_channels_missing",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].channels"
+  },
+  {
+   "name": "invalid_adapter_endpoint_unknown_key",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ],
+       "side": "left"
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0]"
+  },
+  {
+   "name": "invalid_adapter_duplicate_channel",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 0,
+         "joint": "j2"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].channels[1].channel"
+  },
+  {
+   "name": "invalid_adapter_duplicate_joint",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j1"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].channels[1].joint"
+  },
+  {
+   "name": "invalid_adapter_channel_negative",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": -1,
+         "joint": "j1"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].channels[0].channel"
+  },
+  {
+   "name": "invalid_adapter_joint_empty",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": " "
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].channels[0].joint"
+  },
+  {
+   "name": "invalid_adapter_channel_row_unknown_key",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1",
+         "sign": 1
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints[0].channels[0]"
+  },
+  {
+   "name": "invalid_adapter_seventeen_endpoints",
+   "datasheet": {
+    "format": "feagi.datasheet/1",
+    "ports": [
+     {
+      "name": "p_in",
+      "dir": "in"
+     }
+    ],
+    "adapter": {
+     "stamp": {
+      "robot_model": "arm_a",
+      "mode": "sim",
+      "controller_pack_version": "1.2.0"
+     },
+     "endpoints": [
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      },
+      {
+       "io_id": "b3N2aQAAAAA=",
+       "dims": [
+        3,
+        1,
+        1
+       ],
+       "channels": [
+        {
+         "channel": 0,
+         "joint": "j1"
+        },
+        {
+         "channel": 1,
+         "joint": "j2"
+        },
+        {
+         "channel": 2,
+         "joint": "j3"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "valid": false,
+   "error_path": "adapter.endpoints"
   }
  ]
 }

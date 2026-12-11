@@ -34,6 +34,8 @@ guessing.
 1. When Studio is connected (`read_design_notebook` exists), call `read_design_notebook` (no arguments).
    Never propose a hypothesis that matches a `dead_end`. If there is no `goal`, write one
    before building.
+   When `lookup_lessons` is a tool, also look up the user's lessons learned for the goal's
+   behavior (neurorobotics-studio skill, "Lessons learned").
 2. `health_check()` to confirm FEAGI answers and see the genome name, area count, burst
    status, and any pending amalgamation. If it fails, go to
    [references/debugging.md](references/debugging.md) and call `diagnose_feagi_runtime()`.
@@ -176,7 +178,7 @@ independent calls together in one turn, and never poll physics or logs in a loop
 | `get_connectivity()` across many pairs | `get_connectivity_summary(src_filter=...)` |
 | `inspect_cortical_areas_batch()` | `inspect_cortical_areas_minimal()` |
 | `list_morphologies()` | `list_morphologies_summary()`, or `get_morphology()` for one rule |
-| `get_agent_device_registrations()` on a large body | `get_motor_group_summary()` or `get_agent_joint_map()` |
+| `get_agent_device_registrations(full=True)` on a large body | `get_motor_group_summary()` or `get_agent_joint_map()` |
 | `get_log_tail()` unfiltered | `get_log_tail(message_contains=...)` or `get_last_failed_mutation()` |
 
 `monitor_activity()`, `get_sensor_snapshot_last()`, `get_voxel_neurons()`, and

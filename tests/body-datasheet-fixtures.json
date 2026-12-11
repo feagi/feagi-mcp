@@ -713,6 +713,73 @@
       },
       "valid": false,
       "error_path": "bodyy"
+    },
+    {
+      "name": "valid_hand_segment_keys",
+      "datasheet": {
+        "format": "feagi.datasheet/1",
+        "body": {
+          "format": "nrs.body/1",
+          "roles_version": "1.0",
+          "family": "hand",
+          "joints_used": [
+            "hand_left.index",
+            "hand_right.index",
+            "hand.thumb_bend"
+          ]
+        }
+      },
+      "valid": true,
+      "error_path": null
+    },
+    {
+      "name": "invalid_segment_key_of_other_family",
+      "datasheet": {
+        "format": "feagi.datasheet/1",
+        "body": {
+          "format": "nrs.body/1",
+          "roles_version": "1.0",
+          "family": "hand",
+          "joints_used": [
+            "arm_left.elbow_bend"
+          ]
+        }
+      },
+      "valid": false,
+      "error_path": "joints_used"
+    },
+    {
+      "name": "invalid_segment_key_of_other_limb",
+      "datasheet": {
+        "format": "feagi.datasheet/1",
+        "body": {
+          "format": "nrs.body/1",
+          "roles_version": "1.0",
+          "family": "hand",
+          "joints_used": [
+            "hand_left.elbow_bend"
+          ]
+        }
+      },
+      "valid": false,
+      "error_path": "joints_used"
+    },
+    {
+      "name": "invalid_segment_key_listed_twice",
+      "datasheet": {
+        "format": "feagi.datasheet/1",
+        "body": {
+          "format": "nrs.body/1",
+          "roles_version": "1.0",
+          "family": "hand",
+          "joints_used": [
+            "hand_left.index",
+            "hand_left.index"
+          ]
+        }
+      },
+      "valid": false,
+      "error_path": "joints_used"
     }
   ]
 }

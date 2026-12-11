@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -22,6 +23,8 @@ from feagi_mcp.value_coding import (
     encode_class_potential,
     escalate_for_exact_values,
     passthrough_threshold,
+    slice_pattern_row,
+    validate_src_range,
 )
 
 TWIN = "dHdpbjAwMDE="
@@ -273,6 +276,114 @@ class TestExpandValueToBins:
         )
         result = await client.expand_value_to_bins("x", 16, "n", "r", [100, 0, 0])
         assert result["error"] == "not_a_value_plane"
+
+
+def _bins_client(client, width: int = 1273) -> None:
+    client.fetch_cortical_area_properties = AsyncMock(
+        return_value={"cortical_dimensions": [width, 1, 1], "neuron_post_synaptic_potential": 1.0}
+    )
+    client.create_cortical_area = AsyncMock(
+        side_effect=[{"cortical_id": "YmluczAwMDE="}, {"cortical_id": "aG90MDAwMDE="}]
+    )
+    client.update_cortical_area = AsyncMock(return_value={"success": True})
+    client.update_cortical_mapping = AsyncMock(return_value={"success": True})
+    client.create_morphology = AsyncMock(return_value={"success": True})
+
+
+class TestExpandValueToBinsSliceAndCoding:
+    def test_value_min_shifts_the_bin_edges(self) -> None:
+        geometry = bins_geometry(9, 1.0, 0.1)
+        assert geometry["threshold_increment_z"] == pytest.approx(0.1)
+        assert geometry["base_threshold"] == pytest.approx(0.15)
+        # Bin z fires at value_min + (z + 0.5) * step: a value of 0.1 fires no bin.
+        assert geometry["base_threshold"] > 0.1
+        assert bins_geometry(4, 1.0)["base_threshold"] == pytest.approx(0.125)
+
+    def test_value_min_must_sit_below_value_max(self) -> None:
+        with pytest.raises(ValueError):
+            bins_geometry(4, 1.0, 1.0)
+        with pytest.raises(ValueError):
+            bins_geometry(4, 1.0, -0.1)
+
+    def test_src_range_validation(self) -> None:
+        assert validate_src_range([10, 109], 1273) == (10, 109)
+        assert isinstance(validate_src_range([10, 1273], 1273), str)
+        assert isinstance(validate_src_range([5, 4], 1273), str)
+        assert isinstance(validate_src_range([1], 1273), str)
+
+    def test_slice_row_maps_x_to_column_zero(self) -> None:
+        assert slice_pattern_row(0, 99) == [["0..99", "*", 0], ["?", "?", "*"]]
+        assert slice_pattern_row(200, 299) == [["200..299", "*", 0], ["?-200", "?", "*"]]
+
+    @pytest.mark.asyncio
+    async def test_slice_width_and_morphology(self, client) -> None:
+        _bins_client(client)
+        result = await client.expand_value_to_bins(
+            "ZGVwdGgwMDE=", 9, "Band_Bins", "r", [0, 0, 0], 1.0, src_range=[300, 399], value_min=0.1
+        )
+        assert "error" not in result
+        assert client.create_cortical_area.await_args.kwargs["dimensions"] == [100, 1, 9]
+        assert result["bins_width"] == 100
+        morph = client.create_morphology.await_args.args
+        assert morph[1] == "patterns"
+        assert morph[2]["patterns"] == [[["300..399", "*", 0], ["?-300", "?", "*"]]]
+        rule = client.update_cortical_mapping.await_args.args[2][0]
+        assert rule["morphology_id"] == morph[0]
+        bins_updates = client.update_cortical_area.await_args_list[1].args[1]
+        assert bins_updates["neuron_fire_threshold"] == pytest.approx(0.15)
+
+    @pytest.mark.asyncio
+    async def test_bad_src_range_creates_nothing(self, client) -> None:
+        _bins_client(client)
+        result = await client.expand_value_to_bins("x", 9, "n", "r", [0, 0, 0], src_range=[0, 5000])
+        assert result["error"] == "invalid_input"
+        client.create_cortical_area.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unknown_coding_is_rejected(self, client) -> None:
+        result = await client.expand_value_to_bins("x", 9, "n", "r", [0, 0, 0], coding="binary")
+        assert result["error"] == "invalid_input"
+
+    @pytest.mark.asyncio
+    async def test_one_hot_builds_two_areas_and_two_rules(self, client) -> None:
+        _bins_client(client)
+        result = await client.expand_value_to_bins(
+            "ZGVwdGgwMDE=", 9, "Near", "r", [0, 0, 0], coding="one_hot"
+        )
+        assert "error" not in result
+        assert result["bins_area"] == "YmluczAwMDE="
+        assert result["one_hot_area"] == "aG90MDAwMDE="
+        assert client.create_cortical_area.await_count == 2
+        second = client.create_cortical_area.await_args_list[1].kwargs
+        assert second["name"] == "Near_OneHot"
+        assert second["dimensions"] == [1273, 1, 9]
+        rows = {
+            c.args[0]: c.args[2]["patterns"][0] for c in client.create_morphology.await_args_list
+        }
+        assert rows["one_hot_same_bin"] == [["*", "*", "*"], ["?", "?", "?"]]
+        assert rows["one_hot_bin_below"] == [["*", "*", "*"], ["?", "?", "?-1"]]
+        last = client.update_cortical_mapping.await_args_list[-1].args
+        assert (last[0], last[1]) == ("YmluczAwMDE=", "aG90MDAwMDE=")
+        assert [r["postSynapticCurrent_multiplier"] for r in last[2]] == [1, -1]
+        assert {r["synaptic_delay_bursts"] for r in last[2]} == {1}
+        # Thermometer stage keeps its PSP undivided across its two synapses.
+        assert (
+            client.update_cortical_area.await_args_list[1].args[1][
+                "neuron_psp_uniform_distribution"
+            ]
+            is True
+        )
+        # Never an in-area chain: no mapping from an area to itself.
+        for call in client.update_cortical_mapping.await_args_list:
+            assert call.args[0] != call.args[1]
+
+    @pytest.mark.asyncio
+    async def test_reply_stays_small_on_a_wide_plane(self, client) -> None:
+        _bins_client(client)
+        result = await client.expand_value_to_bins(
+            "ZGVwdGgwMDE=", 9999, "Wide", "r", [0, 0, 0], coding="one_hot"
+        )
+        assert len(json.dumps(result).encode()) < 20_000
 
 
 class TestDecodeClassMapClient:

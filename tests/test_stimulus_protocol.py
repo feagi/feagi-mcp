@@ -28,26 +28,12 @@ class FakeResponse:
 
 
 def _sample(ts: int, fired: dict[str, list[list[int]]], available: bool = True) -> dict[str, Any]:
-    areas = {
-        a: {
-            "coordinates_x": [v[0] for v in vs],
-            "coordinates_y": [v[1] for v in vs],
-            "coordinates_z": [v[2] for v in vs],
-            "fired_count": len(vs),
-        }
-        for a, vs in fired.items()
-    }
-    return {
-        "timestep": ts,
-        "current_burst": ts,
-        "sample_available": available,
-        "sampled_burst_fired_nothing": not fired,
-        "cortical_areas": areas,
-    }
+    """Scripted firing of one burst: area -> voxels. ``available=False`` = no ledger frame."""
+    return {"ts": ts, "fired": fired, "available": available}
 
 
 class FakeHttp:
-    """Counter advances one per read; fire queue is scripted by timestep."""
+    """Counter advances one per read; firing is served as Fire Ledger frames."""
 
     def __init__(self, samples: dict[int, dict[str, Any]], start: int = 100, interval: float = 0.1):
         self.samples = samples
@@ -55,20 +41,54 @@ class FakeHttp:
         self.interval = interval
         self.posts: list[dict[str, Any]] = []
         self.post_counters: list[int] = []
+        self.history_reads = 0
+        self.counter_at_history_reads: list[int] = []
+        self.queue_reads = 0
+        self.deletes: list[dict[str, Any]] = []
+        self.first_post_after_subscribe = False
+        self.subscribed = False
 
-    async def get(self, url: str) -> FakeResponse:
+    def _frames(self, area: str, window: int) -> list[dict[str, Any]]:
+        current = self.counter + 1  # the burst after the last post has landed
+        frames = []
+        for b in range(max(0, current - window + 1), current + 1):
+            sample = self.samples.get(b)
+            if sample is not None and not sample["available"]:
+                continue  # no frame for this burst
+            voxels = ((sample or {}).get("fired") or {}).get(area, [])
+            frames.append({"burst": b, "voxels": voxels, "memory_neuron_ids": []})
+        return frames
+
+    async def get(self, url: str, params: dict[str, str] | None = None) -> FakeResponse:
         if url.endswith("/burst_counter"):
             self.counter += 1
             return FakeResponse(self.counter)
         if url.endswith("/burst_engine/config"):
             return FakeResponse({"burst_interval_seconds": self.interval})
+        if url.endswith("/burst_engine/fire_history"):
+            assert params is not None
+            self.history_reads += 1
+            self.counter_at_history_reads.append(self.counter)
+            self.subscribed = True
+            window = int(params["bursts"])
+            areas = {
+                a: {"name": a, "window": window, "frames": self._frames(a, window)}
+                for a in params["areas"].split(",")
+            }
+            return FakeResponse({"current_burst": self.counter + 1, "areas": areas})
         if url.endswith("/fire_queue/detailed"):
-            ts = self.counter
-            return FakeResponse(self.samples.get(ts, _sample(ts, {})))
+            self.queue_reads += 1
+            raise AssertionError("run_stimulus_protocol must not read the fire queue")
         raise AssertionError(url)
+
+    async def delete(self, url: str, params: dict[str, str]) -> FakeResponse:
+        assert url.endswith("/burst_engine/fire_history")
+        self.deletes.append(params)
+        return FakeResponse({})
 
     async def post(self, url: str, json: dict[str, Any]) -> FakeResponse:
         assert url.endswith("/v1/agent/manual_stimulation")
+        assert self.subscribed, "ledger must be subscribed before the first post"
         self.posts.append(json)
         self.post_counters.append(self.counter)
         return FakeResponse({"success": True, "unique_neuron_ids": 1, "matched_coordinates": 1})
@@ -126,22 +146,6 @@ async def test_each_burst_recorded_once_and_filtered_to_record_areas() -> None:
     assert out["areas"][AREA_MEM]["firing_bursts"] == 1
 
 
-async def test_duplicate_sample_timestep_counts_once() -> None:
-    # Sampler stuck on burst 101 for every read.
-    http = FakeHttp({})
-    sample = _sample(101, {AREA_A: [[0, 0, 0]]})
-
-    async def stuck_get(url: str) -> FakeResponse:
-        if url.endswith("/fire_queue/detailed"):
-            return FakeResponse(sample)
-        return await FakeHttp.get(http, url)
-
-    http.get = stuck_get  # type: ignore[method-assign]
-    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A], compact=False)
-    assert len(out["bursts"]) == 1
-    assert out["areas"][AREA_A]["voxel_counts"] == {"0,0,0": 1}
-
-
 async def test_steps_tagged_with_label_and_posted_bursts() -> None:
     samples = {
         101: _sample(101, {AREA_A: [[0, 0, 0]]}),  # posted 100 (step 0)
@@ -166,22 +170,54 @@ async def test_steps_tagged_with_label_and_posted_bursts() -> None:
     assert last["label"] is None and last["first_burst"] == 103
 
 
-async def test_missed_bursts_listed() -> None:
+async def test_missed_bursts_are_bursts_without_a_ledger_frame() -> None:
     samples = {
         101: _sample(101, {AREA_A: [[0, 0, 0]]}),
+        102: _sample(102, {}, available=False),
+        103: _sample(103, {}, available=False),
         104: _sample(104, {AREA_A: [[0, 0, 0]]}),
     }
     http = FakeHttp(samples)
-
-    async def get(url: str) -> FakeResponse:
-        if url.endswith("/fire_queue/detailed"):
-            return FakeResponse(samples.get(http.counter, _sample(http.counter, {}, False)))
-        return await FakeHttp.get(http, url)
-
-    http.get = get  # type: ignore[method-assign]
     out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A], tail_bursts=1, compact=False)
     assert out["bursts_missed"] == [102, 103]
     assert [r["burst"] for r in out["bursts"]] == [101, 104]
+
+
+async def test_silent_bursts_have_frames_and_are_not_missed() -> None:
+    http = FakeHttp({})
+    out = await _client(http).run_stimulus_protocol(STEPS, [AREA_A], tail_bursts=1)
+    assert out["bursts_missed"] == []
+
+
+async def test_150_bursts_at_15hz_all_run_with_ledger_only() -> None:
+    interval = 1.0 / 15.0
+    area = "area_x"
+    fired_at = {ts: {area: [[ts % 5, 0, 0]]} for ts in range(100, 400) if ts % 2 == 0}
+    samples = {ts: _sample(ts, f) for ts, f in fired_at.items()}
+    steps = [
+        {"bursts": 50, "label": "a", "stimuli": [{"area_id": area, "coordinates": [[0, 0, 0]]}]},
+        {"bursts": 50, "label": "rest", "stimuli": []},
+        {"bursts": 40, "label": "b", "stimuli": [{"area_id": area, "coordinates": [[1, 0, 0]]}]},
+    ]
+    http = FakeHttp(samples, interval=interval)
+    out = await _client(http).run_stimulus_protocol(steps, [area], tail_bursts=10)
+    assert out["success"] is True, out
+    assert out["bursts_run"] == out["bursts_requested"] == 150
+    assert http.queue_reads == 0
+    assert http.counter_at_history_reads[-1] >= http.post_counters[-1] + 2
+    assert len(http.posts) == 90  # rest and tail post nothing
+    assert http.deletes == [{"areas": area}]  # released
+    assert [s["bursts_posted"] for s in out["steps"]] == [50, 50, 40]
+    assert out["steps"][0]["first_burst"] == 100 and out["steps"][2]["first_burst"] == 200
+    assert out["bursts_missed"] == []
+    # step tagging: a post at counter c fires on burst c + 1
+    by_step = [s["fires"].get(area, {}).get("firing_bursts", 0) for s in out["steps"]]
+    # posts at 100..149 (step 0) fire on 101..150, rest 150..199 on 151..200, step 2 on 201..239;
+    # frames 240..250 follow the last post and belong to step 2 too.
+    owner_ranges = [(101, 150), (151, 200), (201, 250)]
+    expected = [sum(lo <= ts <= hi for ts in fired_at) for lo, hi in owner_ranges]
+    assert by_step == expected
+    assert len(json.dumps(out).encode("utf-8")) < STIMULUS_PROTOCOL_REPLY_BUDGET_BYTES
 
 
 async def test_total_capped_at_hold_max() -> None:
@@ -198,10 +234,10 @@ async def test_total_capped_at_hold_max() -> None:
 async def test_timeout_guard_reports_failure(monkeypatch: Any) -> None:
     http = FakeHttp({})
 
-    async def frozen(url: str) -> FakeResponse:
+    async def frozen(url: str, params: dict[str, str] | None = None) -> FakeResponse:
         if url.endswith("/burst_counter"):
             return FakeResponse(100)
-        return await FakeHttp.get(http, url)
+        return await FakeHttp.get(http, url, params)
 
     http.get = frozen  # type: ignore[method-assign]
     ticks = iter(range(0, 10_000, 5))
@@ -217,10 +253,10 @@ CUSTOM_ID = "Y0NtZF9MX2s="
 class NamedHttp(FakeHttp):
     """FEAGI answers only to cortical ids; the id/name list maps one CUSTOM area."""
 
-    async def get(self, url: str) -> FakeResponse:
+    async def get(self, url: str, params: dict[str, str] | None = None) -> FakeResponse:
         if url.endswith("/cortical_area/cortical_id_name_mapping"):
             return FakeResponse({CUSTOM_ID: "Cmd_Area", AREA_A: "Other"})
-        return await super().get(url)
+        return await super().get(url, params)
 
     async def post(self, _url: str, json: dict[str, Any]) -> FakeResponse:
         self.posts.append(json)

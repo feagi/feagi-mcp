@@ -2,7 +2,7 @@
   "name": "feagi",
   "displayName": "FEAGI Neural Monitor",
   "description": "Observe and control FEAGI neural systems for LLM-assisted circuit design",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "publisher": "neuraville",
   "categories": ["AI", "Robotics", "Science"],
   "keywords": ["feagi", "neural", "brain", "robotics", "mcp", "ai"],
@@ -148,7 +148,7 @@
     {
       "name": "add_mujoco_scene_object",
       "category": "embodiment",
-      "description": "Add one primitive to the running MuJoCo scene"
+      "description": "Add one primitive, conveyor belt or feeder to the running MuJoCo scene"
     },
     {
       "name": "set_safety_boundary",

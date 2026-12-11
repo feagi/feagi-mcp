@@ -11,6 +11,7 @@ from feagi_mcp.feagi_client import FeagiClient
 from feagi_mcp.region_circuit import (
     area_role,
     collect_member_areas,
+    crossing_violations,
     mapping_edges,
     region_io_blockers,
     summarize_region_circuit,
@@ -199,10 +200,10 @@ class TestRegionIoBlockers:
         assert [r["area_id"] for r in out["blocks_output"]["incoming_from_outside"]] == [
             OUTSIDE_SRC
         ]
-        # the child region counts as another region (core uses direct containment)
+        # a mapping into a nested child region crosses the child's edge (R2)
         assert out["can_be_input"] is False
         assert [r["area_id"] for r in out["blocks_input"]["outgoing_to_outside"]] == [NESTED]
-        assert out["blocks_input"]["outgoing_to_outside"][0]["region_title"] == "Inner"
+        assert {v["needs"] for v in out["violations"]} >= {"input_port"}
 
     def test_area_with_only_internal_mappings_can_be_either(self):
         out = region_io_blockers(_regions(), _cortical_map(), _names(), IPU)
@@ -222,6 +223,68 @@ class TestRegionIoBlockers:
         assert region_io_blockers(_regions(), _cortical_map(), _names(), "ghost")["error"] == (
             "area_not_in_a_region"
         )
+
+    def _blockers(self, src, dst, area, regions=None):
+        regs = regions or _regions()
+        return region_io_blockers(regs, {src: {dst: RULE}}, {}, area)
+
+    def test_child_region_internal_area_is_not_reachable_from_parent(self):
+        out = self._blockers(HIDDEN, NESTED, HIDDEN)
+        assert out["can_be_input"] is False
+        assert [(v["region_id"], v["needs"]) for v in out["violations"]] == [
+            ("child", "input_port")
+        ]
+
+    def test_exported_port_chain_is_valid(self):
+        regs = _regions()
+        regs["child"]["designated_inputs"] = [NESTED]
+        regs["circ"]["designated_inputs"] = [IPU, NESTED]  # exported: not a member of circ
+        # HIDDEN (circ) -> NESTED enters child only; NESTED is child's input port
+        assert crossing_violations(regs, HIDDEN, NESTED) == []
+
+    def test_exported_entry_without_child_listing_is_invalid(self):
+        regs = _regions()
+        regs["circ"]["designated_inputs"] = [IPU, NESTED]
+        # from outside the root board: needs NESTED exported by circ AND listed by child
+        out = crossing_violations(regs, OUTSIDE_SRC, NESTED)
+        assert {"circ", "child"} >= {v["region_id"] for v in out} and out
+
+    def test_exported_chain_from_outside(self):
+        regs = _regions()
+        regs["child"]["designated_inputs"] = [NESTED]
+        regs["circ"]["designated_inputs"] = [IPU, NESTED]
+        regs["root"]["designated_outputs"] = []
+        # source on root (the LCA) enters circ then child through exported ports: valid
+        assert crossing_violations(regs, OUTSIDE_SRC, NESTED) == []
+
+    def test_sibling_regions_need_output_and_input_ports(self):
+        regs = _regions()
+        sib = _cid(b"csibling")
+        regs["root"]["regions"] = ["circ", "sib"]
+        regs["sib"] = {"title": "Sibling", "parent_region_id": "root", "areas": [sib]}
+        out = crossing_violations(regs, HIDDEN, sib)
+        assert [(v["region_id"], v["needs"]) for v in out] == [
+            ("circ", "output_port"),
+            ("sib", "input_port"),
+        ]
+        regs["circ"]["designated_outputs"] = [HIDDEN]
+        regs["sib"]["designated_inputs"] = [sib]
+        assert crossing_violations(regs, HIDDEN, sib) == []
+
+    def test_three_level_chain_needs_every_edge(self):
+        regs = _regions()
+        grand = _cid(b"cgrand00")
+        regs["child"]["regions"] = ["grand"]
+        regs["grand"] = {"title": "Deep", "parent_region_id": "child", "areas": [grand]}
+        out = crossing_violations(regs, HIDDEN, grand)
+        assert [v["region_id"] for v in out] == ["grand", "child"]  # innermost first
+
+    def test_same_region_mapping_has_no_violation(self):
+        assert crossing_violations(_regions(), HIDDEN, OPU) == []
+
+    def test_parent_other_areas_blocker_for_the_child(self):
+        assert self._blockers(NESTED, HIDDEN, NESTED)["can_be_input"] is False
+        assert self._blockers(HIDDEN, OPU, HIDDEN)["can_be_input"] is True
 
     async def test_client_tool_reads_the_three_payloads(self):
         client = FeagiClient()

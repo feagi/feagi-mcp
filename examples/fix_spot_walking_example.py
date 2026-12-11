@@ -21,7 +21,7 @@ agents = await get_registered_agents()
 mujoco_agent_id = agents[0]  # Get the MuJoCo agent ID
 
 # CRITICAL: Inspect the device registrations to understand motor structure
-device_regs = await get_agent_device_registrations(mujoco_agent_id)
+device_regs = await get_agent_device_registrations(mujoco_agent_id, full=True)
 
 # Returns:
 # {

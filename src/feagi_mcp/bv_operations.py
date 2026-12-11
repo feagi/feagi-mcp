@@ -155,6 +155,12 @@ BV_OPERATIONS: Final[tuple[BvOperation, ...]] = (
         "Connectome mapping properties",
     ),
     BvOperation(
+        "get_connectome_io_plates",
+        "GET",
+        "/v1/connectome/io_plates",
+        "Per-agent IO plates (read-only): plates with owner, label, connected, area ids; Unassigned areas",
+    ),
+    BvOperation(
         "get_connectome_cortical_areas_list_detailed",
         "GET",
         "/v1/connectome/cortical_areas/list/detailed",

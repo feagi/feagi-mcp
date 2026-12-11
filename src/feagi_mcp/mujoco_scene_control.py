@@ -9,6 +9,7 @@ outside this package.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlparse
@@ -70,6 +71,17 @@ FENCE_STATUS_KEYS = (
     "workspace_max_mm",
 )
 _DEFAULT_RGBA = [0.2, 0.6, 1.0, 1.0]
+_PLAIN_SHAPES = ("sphere", "box", "capsule", "bin")
+# Mirror of the simulator controller's own limits (mujoco_scene_objects.py: CONVEYOR_*,
+# FEEDER_*); the controller stays the authority and re-validates every document.
+CONVEYOR_LENGTH_RANGE_MM = (100.0, 5000.0)
+CONVEYOR_WIDTH_RANGE_MM = (20.0, 2000.0)
+CONVEYOR_HEIGHT_RANGE_MM = (20.0, 2000.0)
+CONVEYOR_SPEED_RANGE_MM_S = (0.0, 500.0)
+CONVEYOR_DIRECTIONS = ("+x", "-x", "+y", "-y")
+FEEDER_INTERVAL_RANGE_S = (0.5, 60.0)
+FEEDER_POOL_RANGE = (1, 50)
+FEEDER_SHAPES = ("sphere", "box", "capsule")
 
 Poster = Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]]
 
@@ -164,12 +176,13 @@ class MujocoSceneControl:
             }
         body = dict(body or {})
         if action == "apply_scene_objects" and isinstance(body.get("objects"), list):
-            body["objects"] = [
-                {**obj, "size_mm": normalize_size_mm(obj.get("shape"), obj["size_mm"])}
-                if isinstance(obj, dict) and isinstance(obj.get("size_mm"), list)
-                else obj
-                for obj in body["objects"]
-            ]
+            try:
+                for item in body["objects"]:
+                    if isinstance(item, dict):
+                        check_scene_id(item.get("id"))
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            body["objects"] = [_normalize_scene_item(item) for item in body["objects"]]
         payload = {"action": action, **body}
         target = resolve_control_target(controller_id)
         if not target.get("ok"):
@@ -197,9 +210,16 @@ class MujocoSceneControl:
         contacts: list[dict[str, Any]],
         controller_id: str = "mujoco",
         control_url: str | None = None,
+        actuators: bool = False,
     ) -> dict[str, Any]:
-        """Run the controller's read-only physics ``measure`` primitive."""
-        payload = {"action": "measure", "bodies": bodies, "contacts": contacts}
+        """Run the controller's read-only physics ``measure`` primitive.
+
+        ``actuators=True`` adds the controller's per-actuator command (``ctrl``, by actuator
+        name) to the result under ``actuators``.
+        """
+        payload: dict[str, Any] = {"action": "measure", "bodies": bodies, "contacts": contacts}
+        if actuators:
+            payload["actuators"] = True
         if control_url:
             try:
                 base = loopback_base_url(control_url)
@@ -375,6 +395,46 @@ def _friction_or_none(friction: list[float] | None) -> list[float] | None:
     return parsed
 
 
+def _quat_or_none(quat: list[float] | None) -> list[float] | None:
+    """Validate an orientation ``[w, x, y, z]``, or ``None`` if omitted (identity)."""
+    if quat is None:
+        return None
+    if len(quat) != 4:
+        raise ValueError("quat must be [w, x, y, z].")
+    parsed: list[float] = []
+    for value in quat:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("quat values must be numbers.")
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("quat values must be finite.")
+        parsed.append(number)
+    if math.sqrt(sum(v * v for v in parsed)) < 1e-9:
+        raise ValueError("quat must be non-zero.")
+    return parsed
+
+
+SCENE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def suggest_scene_id(object_id: str) -> str:
+    """Convert an id to the scene-id rule: ``beltA`` -> ``belt_a`` (same rule as Studio)."""
+    cleaned = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", object_id.strip()).lower()
+    cleaned = re.sub(r"_+", "_", re.sub(r"[^a-z0-9_]", "_", cleaned)).strip("_")
+    if not cleaned:
+        return "object"
+    return cleaned if cleaned[0].isalpha() else f"object_{cleaned}"
+
+
+def check_scene_id(object_id: Any) -> None:
+    """Refuse a scene-item id that Studio's name rule cannot hold (objects and feeders)."""
+    if isinstance(object_id, str) and not SCENE_ID_PATTERN.match(object_id.strip()):
+        raise ValueError(
+            f"id {object_id!r} must use lowercase letters, numbers and underscores, "
+            f"starting with a letter; try {suggest_scene_id(object_id)!r}."
+        )
+
+
 def normalize_size_mm(shape: Any, size_mm: list[Any]) -> list[Any]:
     """Pad a short ``size_mm`` to the three numbers the controller requires.
 
@@ -389,22 +449,110 @@ def normalize_size_mm(shape: Any, size_mm: list[Any]) -> list[Any]:
     return list(size_mm)
 
 
+def _normalize_scene_item(item: Any) -> Any:
+    """Pad a short ``size_mm`` for the item kinds that use one (plain objects and feeders).
+
+    A conveyor is sized by ``length_mm``/``width_mm``/``height_from_floor_mm`` and has no
+    ``size_mm`` to pad; an item without a list ``size_mm`` is passed through untouched.
+    """
+    if not isinstance(item, dict) or item.get("shape") == "conveyor":
+        return item
+    size = item.get("size_mm")
+    if not isinstance(size, list):
+        return item
+    return {**item, "size_mm": normalize_size_mm(item.get("shape"), size)}
+
+
+def _ranged(value: Any, name: str, bounds: tuple[float, float]) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number.")
+    number = float(value)
+    if not math.isfinite(number) or not bounds[0] <= number <= bounds[1]:
+        raise ValueError(f"{name} must be between {bounds[0]:g} and {bounds[1]:g}.")
+    return number
+
+
+def _reject_fields(kind: str, **fields: Any) -> None:
+    given = [name for name, value in fields.items() if value is not None]
+    if given:
+        raise ValueError(f"{', '.join(given)} do not apply to {kind}.")
+
+
 def scene_object_payload(
     *,
     object_id: str,
-    shape: str,
-    size_mm: list[float],
-    position_mm: list[float],
-    dynamic: bool,
+    shape: str | None = None,
+    size_mm: list[float] | None = None,
+    position_mm: list[float] | None = None,
+    dynamic: bool = False,
     mass_g: float | None = None,
     rgba: list[float] | None = None,
     friction: list[float] | None = None,
+    quat: list[float] | None = None,
+    kind: str = "object",
+    length_mm: float | None = None,
+    width_mm: float | None = None,
+    height_from_floor_mm: float | None = None,
+    direction: str | None = None,
+    speed_mm_s: float | None = None,
+    interval_s: float | None = None,
+    pool_size: int | None = None,
 ) -> dict[str, Any]:
-    """Build one scene-object document in the control-server shape."""
-    if shape not in ("sphere", "box", "capsule"):
-        raise ValueError("shape must be sphere, box, or capsule.")
+    """Build one scene-item document in the control-server shape.
+
+    ``kind="object"`` (default) is a plain primitive, or a conveyor when
+    ``shape="conveyor"``. ``kind="feeder"`` is a release point with a pooled object
+    template. Fields a kind does not use are refused. Omitted optional fields are left
+    out so the controller applies its own defaults.
+    """
     if not object_id.strip():
         raise ValueError("id must be a non-empty string.")
+    check_scene_id(object_id)
+    if kind not in ("object", "feeder"):
+        raise ValueError("kind must be 'object' or 'feeder'.")
+    belt = {
+        "length_mm": length_mm,
+        "width_mm": width_mm,
+        "height_from_floor_mm": height_from_floor_mm,
+        "direction": direction,
+        "speed_mm_s": speed_mm_s,
+    }
+    feeder = {"interval_s": interval_s, "pool_size": pool_size}
+    if kind == "feeder":
+        return _feeder_payload(
+            object_id.strip(),
+            shape,
+            size_mm,
+            position_mm,
+            mass_g,
+            rgba,
+            friction,
+            quat,
+            interval_s,
+            pool_size,
+            belt,
+        )
+    if shape == "conveyor":
+        return _conveyor_payload(
+            object_id.strip(),
+            size_mm,
+            position_mm,
+            rgba,
+            friction,
+            mass_g,
+            quat,
+            feeder,
+            length_mm,
+            width_mm,
+            height_from_floor_mm,
+            direction,
+            speed_mm_s,
+        )
+    _reject_fields("a plain object", **belt, **feeder)
+    if shape not in _PLAIN_SHAPES:
+        raise ValueError("shape must be sphere, box, capsule, bin, or conveyor.")
+    if size_mm is None or position_mm is None:
+        raise ValueError("size_mm and position_mm are required.")
     payload: dict[str, Any] = {
         "id": object_id.strip(),
         "shape": shape,
@@ -419,6 +567,119 @@ def scene_object_payload(
         payload["mass_g"] = mass_g
     elif mass_g is not None:
         payload["mass_g"] = mass_g
+    parsed_friction = _friction_or_none(friction)
+    if parsed_friction is not None:
+        payload["friction"] = parsed_friction
+    parsed_quat = _quat_or_none(quat)
+    if parsed_quat is not None:
+        payload["quat"] = parsed_quat
+    return payload
+
+
+def _xy_or_xyz(position_mm: list[float] | None) -> list[float]:
+    if position_mm is None or len(position_mm) not in (2, 3):
+        raise ValueError("position_mm is required: [x, y] (or [x, y, z], z is ignored).")
+    return [float(v) for v in position_mm]
+
+
+def _conveyor_payload(
+    object_id: str,
+    size_mm: list[float] | None,
+    position_mm: list[float] | None,
+    rgba: list[float] | None,
+    friction: list[float] | None,
+    mass_g: float | None,
+    quat: list[float] | None,
+    feeder_fields: dict[str, Any],
+    length_mm: float | None,
+    width_mm: float | None,
+    height_from_floor_mm: float | None,
+    direction: str | None,
+    speed_mm_s: float | None,
+) -> dict[str, Any]:
+    _reject_fields("a conveyor", size_mm=size_mm, mass_g=mass_g, quat=quat, **feeder_fields)
+    if length_mm is None or width_mm is None or height_from_floor_mm is None:
+        raise ValueError("a conveyor needs length_mm, width_mm and height_from_floor_mm.")
+    payload: dict[str, Any] = {
+        "id": object_id,
+        "shape": "conveyor",
+        "length_mm": _ranged(length_mm, "length_mm", CONVEYOR_LENGTH_RANGE_MM),
+        "width_mm": _ranged(width_mm, "width_mm", CONVEYOR_WIDTH_RANGE_MM),
+        "height_from_floor_mm": _ranged(
+            height_from_floor_mm, "height_from_floor_mm", CONVEYOR_HEIGHT_RANGE_MM
+        ),
+        "position_mm": _xy_or_xyz(position_mm),
+    }
+    if direction is not None:
+        if direction not in CONVEYOR_DIRECTIONS:
+            raise ValueError(f"direction must be one of {CONVEYOR_DIRECTIONS}.")
+        payload["direction"] = direction
+    if speed_mm_s is not None:
+        payload["speed_mm_s"] = _ranged(speed_mm_s, "speed_mm_s", CONVEYOR_SPEED_RANGE_MM_S)
+    if rgba is not None:
+        payload["rgba"] = list(rgba)
+    parsed_friction = _friction_or_none(friction)
+    if parsed_friction is not None:
+        payload["friction"] = parsed_friction
+    return payload
+
+
+def _feeder_payload(
+    object_id: str,
+    shape: str | None,
+    size_mm: list[float] | None,
+    position_mm: list[float] | None,
+    mass_g: float | None,
+    rgba: list[float] | None,
+    friction: list[float] | None,
+    quat: list[float] | None,
+    interval_s: float | None,
+    pool_size: int | None,
+    belt_fields: dict[str, Any],
+) -> dict[str, Any]:
+    _reject_fields("a feeder", quat=quat, **belt_fields)
+    if position_mm is None or len(position_mm) != 3:
+        raise ValueError("position_mm is required: the release point [x, y, z] in mm.")
+    payload: dict[str, Any] = {
+        "kind": "feeder",
+        "id": object_id,
+        "position_mm": [float(v) for v in position_mm],
+    }
+    if shape is not None:
+        if shape not in FEEDER_SHAPES:
+            raise ValueError(f"A feeder's object shape must be one of {FEEDER_SHAPES}.")
+        payload["shape"] = shape
+    if size_mm is not None:
+        payload["size_mm"] = normalize_size_mm(shape, size_mm)
+        used = (
+            payload["size_mm"][:1]
+            if shape == "sphere"
+            else (payload["size_mm"][:2] if shape == "capsule" else payload["size_mm"])
+        )
+        if len(payload["size_mm"]) != 3 or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0 for v in used
+        ):
+            raise ValueError("size_mm needs three numbers, the ones used by the shape > 0.")
+    if interval_s is not None:
+        payload["interval_s"] = _ranged(interval_s, "interval_s", FEEDER_INTERVAL_RANGE_S)
+    if pool_size is not None:
+        if (
+            isinstance(pool_size, bool)
+            or not isinstance(pool_size, (int, float))
+            or float(pool_size) != int(pool_size)
+            or not FEEDER_POOL_RANGE[0] <= int(pool_size) <= FEEDER_POOL_RANGE[1]
+        ):
+            raise ValueError(
+                f"pool_size must be a whole number from {FEEDER_POOL_RANGE[0]} "
+                f"to {FEEDER_POOL_RANGE[1]}."
+            )
+        payload["pool_size"] = int(pool_size)
+    if mass_g is not None:
+        if isinstance(mass_g, bool) or not isinstance(mass_g, (int, float)) or mass_g <= 0:
+            raise ValueError("mass_g must be a number > 0.")
+        payload["mass_g"] = mass_g
+    if rgba is not None:
+        payload["rgba"] = list(rgba)
     parsed_friction = _friction_or_none(friction)
     if parsed_friction is not None:
         payload["friction"] = parsed_friction

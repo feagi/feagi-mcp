@@ -25,7 +25,7 @@ def test_shared_fixture(case: dict) -> None:
 def test_vendored_roles_vocabulary_is_the_nrs_one() -> None:
     doc = json.loads(BODY_ROLES_PATH.read_text("utf-8"))
     assert doc["format"] == "nrs.body_roles/1"
-    assert {f["id"] for f in doc["families"]} == {"human", "serial_arm"}
+    assert {f["id"] for f in doc["families"]} == {"human", "serial_arm", "jaw_gripper", "hand"}
 
 
 PORT_FIT_CASES = json.loads(
@@ -40,3 +40,12 @@ def test_port_fit_shared_fixture(case: dict) -> None:
         assert errors == []
     else:
         assert any(case["error_path"] in e for e in errors), errors
+
+
+def test_port_set_sides_and_sets_come_from_the_vendored_files() -> None:
+    from feagi_mcp.datasheet import BODY_SIDES, PORT_SETS
+
+    assert BODY_SIDES == ("left", "right")
+    assert PORT_SETS["arm_ports"][1] == {"move": "arm_joints"}
+    assert PORT_SETS["grasp_ports"][1] == {"grip": "gripper.jaw_close"}
+    assert PORT_SETS["hand_ports"][1] == {"fingers": "hand_joints"}

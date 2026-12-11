@@ -99,4 +99,7 @@ run that does as well as the active one means the harness, not the circuit, prod
   pass `direction="incoming"`.
 - Deleted vision (`isvi`) areas that keep coming back are recreated from the descriptor
   registration store. Compare stores with `compare_device_registration_store()`.
+- To check what a change did to the registered sensors and motors, do not compare
+  registration dumps by eye: call `compare_device_registration_store(save_as="before")`,
+  make the change, then call it with `compare_to="before"`.
 - `get_cortical_mapping()` reads stored rules safely; prefer it to raw mapping endpoints.

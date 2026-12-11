@@ -62,7 +62,7 @@ burst; a `block_to_block` self-mapping with delay 1 fires every burst. For per-b
 read `get_fire_queue_detailed()` on consecutive bursts or use `probe_area_response()`.
 
 Burst control: `control_burst_engine(action)` with `start`, `resume`, `pause`, or `stop`;
-`pause_burst_engine()` and `resume_burst_engine()` hold and release;
+`pause_burst_engine()` and `resume_burst_engine()` hold and release; `step_burst_engine(n)` runs n bursts while held;
 `set_burst_engine_frequency(frequency_hz)` is the whole rate change. The return confirms
 the setpoint. Do not open the source tree or sample the burst counter unless the user asks
 whether the engine is keeping that period. Pausing affects every connected robot, so say

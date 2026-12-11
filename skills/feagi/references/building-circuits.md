@@ -34,10 +34,10 @@ areas found, rules and synapse count per mapping, `zero_synapse` mappings.
 ```
 
 Spec keys: `region` (`{title, coordinates_3d, coordinates_2d?}` or `{region_id}`), `areas`
-(`{name, dimensions, position?, properties?}`), `morphologies`, `mappings` (`{src, dst, rules,
+(`{name, dimensions, position?, properties?}`), `morphologies` (`{name, type, parameters}`), `mappings` (`{src, dst, rules,
 replace?}`), `templates`, `defaults` (`origin`, `step`). Without `coordinates_2d` the region is
-placed one step past its sibling regions in the same row; given coordinates are read back after
-creation and corrected once if the genome shows another (`created.region_coordinates_2d`).
+placed one step past its sibling regions in the same row; given coordinates are read back and
+corrected once if the genome differs (`created.region_coordinates_2d`).
 Rules take the API keys or the shorthand `morphology`, `psc`, `delay`, `plastic`, `scalar`; the
 dry run validates the same payload the real run sends. Names in `src`/`dst` are spec areas or
 live areas; positions default to a grid (40 apart) from the region's `coordinates_3d`. Example
@@ -66,8 +66,8 @@ in (out if the block maps out of it), `onset_pulse` Onset out, `ring_cpg` ring a
 `drive` in; `phase_window_gate` out; a direction in `ports` replaces them. None: warning.
 `regions` plus `links` builds several regions in one call; a cross link uses this 409 rule.
 Port encoding (`port_encoding`): [concepts.md](concepts.md#port-encoding).
-Direction rule (FEAGI answers 409; the dry run names the mapping): an output cannot have
-an incoming mapping from outside the block, an input cannot have an outgoing one. A both-way port (in both lists) may have both.
+Edge rule (FEAGI answers 409; the dry run names the mapping): a mapping crosses a region edge
+only from an output port to an input port. Ports are declared first, then mappings wired. A both-way port may have both.
 
 Spec keys beyond templates: `delete` (`[{src, dst}]` removes those mappings before the new ones
 are written, so a pair can be rebuilt) and `edit_areas` (`[{name,

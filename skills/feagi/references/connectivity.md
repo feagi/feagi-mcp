@@ -71,10 +71,18 @@ Confirm availability with `describe_connectivity_rules()`; these are the usual c
 
 For downsizing a large input with `projector` (threshold and size choice), see [memory-design.md](memory-design.md) "Memory areas are the learning mechanism for recognition".
 | `bitmask_encoder_x/y/z`, `bitmask_decoder_x/y/z` | Encoder: source voxel i along the axis is bit i (most significant first) and reaches every destination position with that bit set, so 3 source bits need 8 destination voxels. Decoder: the reverse | No |
-| `randomizer`, `lateral_pairs_x` | Named in genomes but not implemented in feagi-core: a rule using them silently creates 0 synapses. Do not use | n/a |
+| `randomizer`, `lateral_pairs_x` | Names only: not implemented in feagi-core, so a rule using them silently creates 0 synapses. `randomizer` does not give random connectivity. Do not use | n/a |
 | `episodic_memory` | Feed a memory area so it forms memory neurons. FEAGI also writes it, non-plastic, as the generated memory-to-twin recall edge | No |
 | `associative_memory` | STDP association from a memory area to any ordinary area other than its own twin | No |
 | `memory_replay` | Legacy. FEAGI replaces it with `episodic_memory` on the memory-to-twin pair; do not wire it | No |
+
+**Sparse random connectivity.** The only random draw is the destination area's `synapse_attractivity`
+(0..100): each candidate synapse a rule proposes forms with that percent chance, so a value below
+100 thins every mapping into that area, not one rule (code-read: the `patterns` and `vectors`
+morphologies draw per candidate synapse). Draws use an unseeded system RNG, so a rebuild gives a
+different wiring; do not rely on a repeatable pattern. Open (unverified live): whether every
+built-in rule thins, so read `get_cortical_synapse_counts()` after setting it, and check the
+count against the expected percent.
 
 ## Mapping rule fields
 

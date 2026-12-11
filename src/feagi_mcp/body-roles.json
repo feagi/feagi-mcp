@@ -65,7 +65,22 @@
       "id": "serial_arm",
       "description": "One serial arm, sideless limb arm.",
       "limbs": [
-        "arm"
+        "arm",
+        "gripper"
+      ]
+    },
+    {
+      "id": "jaw_gripper",
+      "description": "One standalone jaw gripper.",
+      "limbs": [
+        "gripper"
+      ]
+    },
+    {
+      "id": "hand",
+      "description": "One multi-finger hand.",
+      "limbs": [
+        "hand"
       ]
     }
   ],
@@ -100,6 +115,10 @@
     },
     {
       "id": "torso_tilt",
+      "sided": false
+    },
+    {
+      "id": "gripper",
       "sided": false
     }
   ],
@@ -167,6 +186,11 @@
     {
       "id": "torso_tilt",
       "limb": "torso_tilt",
+      "side": null
+    },
+    {
+      "id": "gripper",
+      "limb": "gripper",
       "side": null
     }
   ],
@@ -376,7 +400,8 @@
       "axis_kind": "angle",
       "origin": "body_capture",
       "families": [
-        "human"
+        "human",
+        "hand"
       ],
       "zero": {
         "zero_deg": 0,
@@ -404,7 +429,8 @@
       "axis_kind": "angle",
       "origin": "body_capture",
       "families": [
-        "human"
+        "human",
+        "hand"
       ],
       "zero": {
         "zero_deg": 0,
@@ -432,7 +458,8 @@
       "axis_kind": "angle",
       "origin": "body_capture",
       "families": [
-        "human"
+        "human",
+        "hand"
       ],
       "zero": {
         "zero_deg": 0,
@@ -460,7 +487,8 @@
       "axis_kind": "angle",
       "origin": "body_capture",
       "families": [
-        "human"
+        "human",
+        "hand"
       ],
       "zero": {
         "zero_deg": 0,
@@ -488,7 +516,8 @@
       "axis_kind": "angle",
       "origin": "body_capture",
       "families": [
-        "human"
+        "human",
+        "hand"
       ],
       "zero": {
         "zero_deg": 0,
@@ -512,7 +541,8 @@
       "axis_kind": "angle",
       "origin": "body_capture",
       "families": [
-        "human"
+        "human",
+        "hand"
       ],
       "zero": {
         "zero_deg": 0,
@@ -1068,13 +1098,56 @@
         "sign": 1,
         "direction": "Quaternion component qw, raw -1..1."
       }
+    },
+    {
+      "id": "gripper.jaw_close",
+      "limb": "gripper",
+      "axis_kind": "position",
+      "origin": "robot_only",
+      "families": [
+        "serial_arm",
+        "jaw_gripper"
+      ],
+      "zero": {
+        "zero_deg": null,
+        "reference": "Jaw fully open = 0; fully closed = 1, normalised 0..1 of the jaw's travel."
+      },
+      "positive": {
+        "sign": 1,
+        "direction": "Closing: the jaw moves toward fully closed."
+      }
     }
   ],
   "role_sets": [
     {
       "id": "arm_joints",
       "limb": "arm",
+      "name": "Arm joints",
       "description": "All joints of one serial or human arm, base to tip."
+    },
+    {
+      "id": "hand_joints",
+      "limb": "hand",
+      "name": "Hand joints",
+      "description": "All finger joints of one hand."
+    },
+    {
+      "id": "leg_joints",
+      "limb": "leg",
+      "name": "Leg joints",
+      "description": "All joints of one leg, hip to ankle."
+    },
+    {
+      "id": "torso_joints",
+      "limb": "torso",
+      "name": "Torso joints",
+      "description": "All joints of the torso."
+    },
+    {
+      "id": "head_joints",
+      "limb": "head",
+      "name": "Head joints",
+      "description": "All joints of the head."
     }
   ]
 }

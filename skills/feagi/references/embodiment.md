@@ -25,7 +25,7 @@ become IPU areas and actuators become OPU areas, grouped by `group_id` (unit ind
 | One agent's details | `get_agent_properties(agent_id)` |
 | Motor groups at a glance | `get_motor_group_summary()` |
 | Joint or actuator to OPU mapping, with ranges | `get_agent_joint_map(agent_id)` |
-| Full sensor and motor structure | `get_agent_device_registrations(agent_id)` (large; prefer the two above) |
+| Every sensor and motor unit | `get_agent_device_registrations(agent_id)` (`full=True`: raw, large) |
 | How agents connect (ZMQ/WebSocket endpoints) | `get_agent_connection_endpoints()` |
 
 ## Robots without built-in support
@@ -121,12 +121,18 @@ Settings dialog. They are not cortical areas and not asset-pack XML.
 
 - Read first: `get_mujoco_scene_config()`.
 - **Safety box**: `set_safety_boundary(enabled, workspace_min_mm, workspace_max_mm, frame, pain)`.
-  Corners are millimeters `[x, y, z]`. If the user gives no numbers, choose a box around the
-  robot and say what you chose.
+  Corners are millimeters `[x, y, z]`. With no numbers given, choose a box and say so.
 - **Add an object**: `add_mujoco_scene_object(object_id, shape, size_mm, position_mm, dynamic, mass_g, friction)`.
-  Positions and sizes are millimeters; `size_mm` is `[radius]` for a sphere,
-  `[radius, half_length]` for a capsule, or three half-extents for a box. A weight means `dynamic=True` with `mass_g` in grams. `friction` is
-  `[sliding, torsional, rolling]`; omit it for MuJoCo defaults. Other objects stay.
+  Millimeters; `size_mm` is `[radius]` (sphere), `[radius, half_length]` (capsule) or three
+  half-extents (box). Weight: `dynamic=True` plus `mass_g` (grams). `friction` is
+  `[sliding, torsional, rolling]`. Other objects stay. Ids: `a-z0-9_`, start with a letter.
+- **Conveyor** (`shape="conveyor"`): a moving belt surface that carries objects by friction.
+  Fields: `length_mm`, `width_mm`, `height_from_floor_mm`, `position_mm` `[x, y]`,
+  `direction` (`+x`/`-x`/`+y`/`-y`), `speed_mm_s`; no `size_mm`/`dynamic`.
+- **Feeder** (`kind="feeder"`): a release point that drops pooled objects one per `interval_s`
+  (`pool_size` of them, then it stops). Fields: `position_mm` `[x, y, z]`, `interval_s`,
+  `pool_size` and the object's `shape`, `size_mm`, `mass_g`, `rgba`, `friction`.
+  Independent; chained only by placement. Task-environment experiments refuse scene items.
 - **Cameras, IMU/motors, environment feedback, body attachments**: read the config, then
   `configure_mujoco_scene(action, body)` with a full replacement document (`apply_*` actions
   replace the whole list). Body-mounted cameras use `offset_mm` in the body frame so the
@@ -135,17 +141,15 @@ Settings dialog. They are not cortical areas and not asset-pack XML.
   FEAGI creates areas, a stable `device_id`, and a `feagi_group` above the host's limb count)
   or `io_mode=geometry` (mesh only).
 - `configure_mujoco_scene(action="save_mujoco_general", ...)` with `controllerLoopRateHz`
-  sets how often the embodiment reads sensors and applies commands on the **next** launch (stored as `controllerLoopRateHz`). It
+  sets how often the embodiment reads sensors and applies commands on the **next** launch. It
   does not change the physics timestep or the FEAGI burst rate.
 - Saved MuJoCo scene settings are per robot (embodiment) within an experiment: settings saved
   for one robot do not apply to another robot in the same experiment.
-- If a tool reports a missing control URL, ask the user to restart the MuJoCo controller.
-  Never invent MJCF as a substitute.
+- A missing control URL: ask the user to restart the MuJoCo controller. Never invent MJCF.
 - With Environment Feedback on, the simulator controller fires its Shock input when it rejects
-  a move at the safety box (`nrs-embodiments/controllers/simulators/mujoco/cartesian_safety_state.py`).
-  Wire that Shock through the body adapter to a `bump` port, so exploring or babbling circuits
-  can back off innately instead of repeating rejected moves. Check the platform controller for an
-  equivalent before relying on it on a real body (unverified).
+  a move at the safety box. Wire that Shock through the body adapter to a `bump` port, so
+  exploring circuits back off instead of repeating rejected moves. Check the platform controller
+  for an equivalent before relying on it on a real body (unverified).
 
 ## Simulator asset packs
 

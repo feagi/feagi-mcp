@@ -104,8 +104,15 @@ from feagi_mcp.io_value_conversion import (
 )
 from feagi_mcp.memory_diagnostics import annotate_shared_edges
 from feagi_mcp.morphology_scaling import ScaleRowsError, plan_scaled_rows
+from feagi_mcp.motor_channel_check import (
+    build_matrix,
+    classify_channel,
+    compact_reply,
+    expected_actuators,
+    max_command_deltas,
+)
 from feagi_mcp.motor_channel_explain import LINT_VOXEL_BUDGET, explain_channel, lint_areas
-from feagi_mcp.mujoco_scene_control import loopback_base_url
+from feagi_mcp.mujoco_scene_control import MujocoSceneControl, loopback_base_url
 from feagi_mcp.percentage_coding import UnitCoding
 from feagi_mcp.placement_policy import (
     check_min_separation_to_existing,
@@ -117,6 +124,8 @@ from feagi_mcp.registration_units import (
     ChannelRegistration,
     RegistrationError,
     UnitMatch,
+    channel_count,
+    channel_depth,
     resolve_owner,
 )
 from feagi_mcp.runtime_diagnostics import (
@@ -136,6 +145,10 @@ from feagi_mcp.runtime_diagnostics import (
 from feagi_mcp.sensor_feed_health import gather_feed_stalled
 from feagi_mcp.spike_record import (
     FOREGROUND_BUDGET_S,
+    READ_WINDOW,
+    WINDOW_SLACK,
+    LedgerClient,
+    LedgerCollector,
     expand_region_refs,
     record_spikes_window,
     validate_record_args,
@@ -163,7 +176,10 @@ from feagi_mcp.task_registry import (
     public_view,
 )
 from feagi_mcp.value_coding import (
+    ONE_HOT_BELOW_ROW,
+    ONE_HOT_SAME_ROW,
     PROJECTOR_MORPHOLOGY,
+    THRESHOLD_LEVEL_FRACTION,
     bins_geometry,
     class_count_error,
     decode_fire_queue_classes,
@@ -171,6 +187,8 @@ from feagi_mcp.value_coding import (
     escalate_for_exact_values,
     identity_projector_rule,
     passthrough_threshold,
+    slice_pattern_row,
+    validate_src_range,
     value_destination_updates,
     value_source_updates,
 )
@@ -433,25 +451,6 @@ def _intent_matches(metadata: dict[str, Any], tokens: set[str]) -> int:
         if tag_parts and tag_parts.intersection(tokens):
             score += 2
     return score
-
-
-def _fired_in_areas(fire_queue: dict[str, Any], area_ids: list[str]) -> dict[str, list[list[int]]]:
-    """Fired ``[x, y, z]`` voxels per requested area in a fire-queue sample."""
-    areas = fire_queue.get("cortical_areas")
-    if not isinstance(areas, dict):
-        return {}
-    out: dict[str, list[list[int]]] = {}
-    for area_id in area_ids:
-        entry = areas.get(area_id)
-        if not isinstance(entry, dict):
-            continue
-        xs = entry.get("coordinates_x") or []
-        ys = entry.get("coordinates_y") or []
-        zs = entry.get("coordinates_z") or []
-        voxels = [[int(x), int(y), int(z)] for x, y, z in zip(xs, ys, zs, strict=False)]
-        if voxels:
-            out[area_id] = voxels
-    return out
 
 
 def _looks_like_cortical_id(ref: str) -> bool:
@@ -1409,6 +1408,8 @@ def _channel_aliases(channel: dict[str, Any]) -> list[str]:
 
 
 STIMULATION_HOLD_MAX_MS = 30_000
+#: Minimum stimulus hold of the motor channel check, to cover controller apply latency.
+MOTOR_CHECK_MIN_HOLD_S = 0.3
 
 # Assistant reply budget for run_stimulus_protocol (workspace token rule, 20 KB).
 # Per-burst rows over this are written to a file; the tool reply stays the summary.
@@ -3665,6 +3666,20 @@ class FeagiClient:
             done += 1
         return done
 
+    async def _wait_burst_counter(self, target: int, interval: float) -> bool:
+        """Poll the burst counter (same poll interval as ``_run_burst_gated``) until it
+        reaches ``target``. False on the deadline (``interval * 4 + 1`` s) or no counter."""
+        poll_s = min(max(interval / 4.0, 0.002), 0.05)
+        deadline = time.monotonic() + interval * 4.0 + 1.0
+        while time.monotonic() < deadline:
+            counter = (await self.get_burst_counter()).get("burst_counter")
+            if not isinstance(counter, int):
+                return False
+            if counter >= target:
+                return True
+            await asyncio.sleep(poll_s)
+        return False
+
     async def _hold_stimulation(
         self,
         stimulation_payload: dict[str, list[list[int]]],
@@ -3743,10 +3758,14 @@ class FeagiClient:
         compact: bool = True,
         potential: float | None = None,
     ) -> dict[str, Any]:
-        """Present a timed stimulus sequence and record firing.
+        """Present a timed stimulus sequence and record firing from the Fire Ledger.
 
-        Posts are wall-clock: at a high burst rate they land on only some bursts.
-        For a burst-exact trial use ``schedule_stimulus`` together with ``record_spikes``.
+        Posts are burst-gated: one post per new burst counter value (the loop polls the
+        counter only). Firing is not read per burst: ``record_areas`` are subscribed to the
+        Fire Ledger before the first post and the window is read once after the last burst
+        plus a short settle (re-read in the background when the run is longer than one read
+        window), then released. Each ledger frame is one burst, so no burst is skipped
+        by polling.
 
         The default reply (``compact=True``) is a summary per step and per area. Per-burst
         rows are returned only when ``compact=False``, and only while the reply stays under
@@ -3759,13 +3778,13 @@ class FeagiClient:
         ``repeat`` runs the step list that many times in a row (the tail follows the last
         repeat).
 
-        Each step holds for ``bursts`` bursts; on every new burst counter value
-        all of the step's stimuli are POSTed as one ``manual_stimulation``
-        payload (rest steps post nothing), then the fire queue is read and each
-        distinct sample ``timestep`` is recorded once, keeping ``record_areas``.
-        A sample is tagged with the step of the latest post whose burst counter
-        is strictly lower than the sample timestep (a stimulus posted at counter
-        c fires on burst c+1). Total bursts are capped by
+        Each step holds for ``bursts`` bursts; on every new burst counter value all of the
+        step's stimuli are POSTed as one ``manual_stimulation`` payload (rest steps post
+        nothing). A ledger frame is tagged with the step of the latest post whose burst
+        counter is strictly lower than the frame's burst (a stimulus posted at counter c
+        fires on burst c+1). ``bursts_missed`` lists bursts from the first post + 1 to the
+        last post for which no recorded area has a ledger frame (silent bursts have explicit
+        empty frames, so they are not missed). Total bursts are capped by
         ``STIMULATION_HOLD_MAX_MS``.
         """
         try:
@@ -3863,13 +3882,12 @@ class FeagiClient:
 
         posts: list[tuple[int, int]] = []  # (counter at post, step index)
         step_posts: dict[int, list[int]] = {}
-        observed: set[int] = set()
-        recorded: dict[int, dict[str, list[list[int]]]] = {}
         errors: list[str] = []
         last_counter: int | None = None
         applied: Any = None
 
         async def _on_burst(counter: int, index: int) -> bool:
+            # Posting only: firing is read from the Fire Ledger, never per burst.
             nonlocal last_counter, applied
             last_counter = counter
             step_idx = schedule[index]
@@ -3890,21 +3908,46 @@ class FeagiClient:
                         return False
                 posts.append((counter, step_idx))
                 step_posts.setdefault(step_idx, []).append(counter)
-            fq = await self.get_fire_queue_detailed()
-            ts = fq.get("timestep")
-            if fq.get("error") or not isinstance(ts, int) or fq.get("sample_available") is False:
-                return True
-            observed.add(ts)
-            if ts in recorded:
-                return True
-            fired = _fired_in_areas(fq, record_areas)
-            if fired:
-                recorded[ts] = fired
             return True
 
-        done = await self._run_burst_gated(wanted, interval, _on_burst)
+        # Subscribe before the first post so every burst of the run is in the ledger window.
+        collector = LedgerCollector(
+            cast(LedgerClient, self), record_areas, min(wanted + WINDOW_SLACK, READ_WINDOW)
+        )
+        start_error = await collector.start()
+        if start_error is not None:
+            return {"success": False, "error": "fire_history unavailable", "detail": start_error}
+        collector.begin_pump()
+        try:
+            done = await self._run_burst_gated(wanted, interval, _on_burst)
+            if done is not None and posts:
+                # The last post fires on burst c + 1; wait until counter c + 2 so it has completed.
+                await self._wait_burst_counter(cast(int, last_counter) + 2, interval)
+        finally:
+            await collector.finish()
         if done is None:
             return {"success": False, "error": "burst_counter unavailable"}
+        if collector.error:
+            return {
+                "success": False,
+                "error": "fire_history read failed",
+                "detail": collector.error,
+            }
+
+        recorded: dict[int, dict[str, list[list[int]]]] = {}
+        observed: set[int] = set()
+        if posts:
+            lo = posts[0][0] + 1
+            hi = (last_counter or lo) + 1  # a post at counter c fires on burst c + 1
+            for area_id in record_areas:
+                for ts, frame in collector.frames[area_id].items():
+                    if not lo <= ts <= hi:
+                        continue
+                    observed.add(ts)
+                    # Memory neurons have no voxel; they are reported at (0, 0, 0).
+                    voxels = [*frame[0], *([[0, 0, 0]] * len(frame[1]))]
+                    if voxels:
+                        recorded.setdefault(ts, {})[area_id] = voxels
 
         def _step_of(ts: int) -> int | None:
             owner: int | None = None
@@ -3938,10 +3981,11 @@ class FeagiClient:
                 for v in voxels:
                     key = f"{v[0]},{v[1]},{v[2]}"
                     stats["voxel_counts"][key] = stats["voxel_counts"].get(key, 0) + 1
+        # A burst with no ledger frame in any recorded area (silent bursts have empty frames).
         missed: list[int] = []
-        if posts and observed:
+        if posts:
             lo = posts[0][0] + 1
-            hi = max(max(observed), last_counter or 0)
+            hi = last_counter or lo
             missed = [b for b in range(lo, hi + 1) if b not in observed]
 
         step_rows = []
@@ -5136,10 +5180,13 @@ class FeagiClient:
             return {"error": str(e), "area_id": area_id}
 
     async def get_total_synapse_count(self, include_ipu: bool = False) -> dict[str, Any]:
-        """Total incoming synapses summed over areas, from the incoming listings.
+        """Total incoming synapses summed over areas, from per-area counts.
 
         Every synapse has exactly one target area, so the incoming sum is the brain
-        total. IPU areas are excluded by default (they receive no wired input).
+        total. Counts come from ``cortical_area_properties`` (one cheap read per
+        area, the same source as ``get_cortical_synapse_counts`` without its
+        listing fallback); the full incoming listings are never fetched. IPU areas
+        are excluded by default (they receive no wired input).
         """
         try:
             mapping = await self.get_cortical_id_name_mapping()
@@ -5151,19 +5198,17 @@ class FeagiClient:
                 ipu = set(await self.list_ipu_areas())
                 skipped = [cid for cid in ids if cid in ipu]
                 ids = [cid for cid in ids if cid not in ipu]
-            listings = await asyncio.gather(
-                *(self.list_area_synapses(cid, direction="incoming", view="summary") for cid in ids)
-            )
+            props = await asyncio.gather(*(self.fetch_cortical_area_properties(cid) for cid in ids))
             per_area: dict[str, int] = {}
             errors: dict[str, Any] = {}
-            for cid, listing in zip(ids, listings, strict=True):
-                count = listing.get("synapse_count") if isinstance(listing, dict) else None
+            for cid, area in zip(ids, props, strict=True):
+                count = area.get("incoming_synapse_count") if isinstance(area, dict) else None
                 if isinstance(count, int) and not isinstance(count, bool):
                     per_area[mapping.get(cid) or cid] = count
                 else:
                     errors[cid] = (
-                        listing.get("error", "no synapse_count")
-                        if isinstance(listing, dict)
+                        area.get("error", "no incoming_synapse_count")
+                        if isinstance(area, dict)
                         else "bad_payload"
                     )
             result: dict[str, Any] = {
@@ -5171,7 +5216,7 @@ class FeagiClient:
                 "area_count": len(per_area),
                 "skipped_ipu_areas": len(skipped),
                 "per_area": per_area,
-                "source": "synapse_listing",
+                "source": "cortical_area_properties",
             }
             if errors:
                 result["errors"] = errors
@@ -6107,18 +6152,30 @@ class FeagiClient:
         brain_region_id: str,
         position: list[int],
         value_max: float = 1.0,
+        src_range: list[int] | None = None,
+        value_min: float = 0.0,
+        coding: str = "thermometer",
     ) -> dict[str, Any]:
         """Build a ``W x H x levels`` bin area from a one-layer value plane.
 
-        Bin ``z`` fires when the value is at least ``(z + 0.5) * value_max / levels``
-        (cumulative / thermometer code). Use this where downstream areas must learn from
+        Bins span ``[value_min, value_max]``: bin ``z`` fires when the value is at least
+        ``value_min + (z + 0.5) * (value_max - value_min) / levels`` (cumulative /
+        thermometer code). ``src_range`` ``[first, last]`` bins only that inclusive x slice of
+        a wide plane (the bin area is then ``last - first + 1`` wide). ``coding="one_hot"``
+        adds a second area, ``OneHot[z] = Thermo[z] - Thermo[z + 1]``, wired as the skill's
+        two-area pattern (no in-area chain). Use this where downstream areas must learn from
         depth ranges or class identity by neuron, not by potential.
         """
         src = src_area.strip() if isinstance(src_area, str) else ""
         if not src:
             return {"error": "src_area must be a non-empty string"}
+        if coding not in ("thermometer", "one_hot"):
+            return {
+                "error": "invalid_input",
+                "message": "coding must be 'thermometer' or 'one_hot'",
+            }
         try:
-            geometry = bins_geometry(levels, value_max)
+            geometry = bins_geometry(levels, value_max, value_min)
         except ValueError as e:
             return {"error": "invalid_input", "message": str(e)}
         record = await self.fetch_cortical_area_properties(src)
@@ -6130,10 +6187,21 @@ class FeagiClient:
                 "error": "not_a_value_plane",
                 "message": f"Source must be W x H x 1; got {dims}",
             }
+        width = int(dims[0])
+        bins_width = width
+        slice_rows: list[list[Any]] | None = None
+        if src_range is not None:
+            checked = validate_src_range(src_range, width)
+            if isinstance(checked, str):
+                return {"error": "invalid_input", "message": checked}
+            first, last = checked
+            bins_width = last - first + 1
+            slice_rows = slice_pattern_row(first, last)
+        bins_dims = [bins_width, int(dims[1]), int(levels)]
         created = await self.create_cortical_area(
             name=name,
             cortical_type="CUSTOM",
-            dimensions=[int(dims[0]), int(dims[1]), int(levels)],
+            dimensions=bins_dims,
             position=position,
             brain_region_id=brain_region_id,
         )
@@ -6148,30 +6216,130 @@ class FeagiClient:
             0.0,
             geometry["threshold_increment_z"],
         ]
+        if coding == "one_hot":
+            # Each bin neuron feeds two synapses (same bin, bin below): keep its PSP undivided.
+            dst_updates["neuron_mp_driven_psp"] = False
+            dst_updates["neuron_psp_uniform_distribution"] = True
+        rule = identity_projector_rule()
+        slice_morphology: dict[str, Any] | None = None
+        if slice_rows is not None:
+            morph_name = f"{name}_slice_{slice_rows[0][0]}".replace("..", "_to_").replace(" ", "_")
+            slice_morphology = await self.create_morphology(
+                morph_name, "patterns", {"patterns": [slice_rows]}
+            )
+            if (
+                isinstance(slice_morphology, dict)
+                and slice_morphology.get("error")
+                and not _is_already_exists_error(slice_morphology)
+            ):
+                return {
+                    "error": "create_morphology_failed",
+                    "bins_area": bins_id,
+                    "morphology_create": slice_morphology,
+                }
+            rule = {**rule, "morphology_id": morph_name}
         steps: dict[str, Any] = {
             "source": await self.update_cortical_area(src, value_source_updates()),
             "bins": await self.update_cortical_area(bins_id, dst_updates),
-            "mapping": await self.update_cortical_mapping(
-                src, bins_id, [identity_projector_rule()]
-            ),
+            "mapping": await self.update_cortical_mapping(src, bins_id, [rule]),
         }
+        one_hot_id: str | None = None
+        if coding == "one_hot":
+            one_hot = await self._build_one_hot_stage(
+                bins_id, f"{name}_OneHot", bins_dims, brain_region_id, position
+            )
+            steps.update(one_hot["steps"])
+            one_hot_id = one_hot.get("one_hot_area")
+            if one_hot.get("error"):
+                steps["one_hot"] = {"error": one_hot["error"], "detail": one_hot.get("detail")}
         failed = {k: v for k, v in steps.items() if isinstance(v, dict) and v.get("error")}
         result: dict[str, Any] = {
             "src_area": src,
             "bins_area": bins_id,
             "levels": levels,
+            "value_min": value_min,
             "value_max": value_max,
+            "bins_dimensions": bins_dims,
             **geometry,
-            "coding": "cumulative: a value in level k fires bins 0..k-1",
+            "coding": (
+                "cumulative: a value in level k fires bins 0..k-1"
+                if coding == "thermometer"
+                else (
+                    "one_hot: bins_area is the thermometer stage; one_hot_area fires only "
+                    "bin k for a value in level k (OneHot[z] = Thermo[z] - Thermo[z+1])"
+                )
+            ),
             "note": (
                 "Source neuron_mp_driven_psp and neuron_psp_uniform_distribution are area-wide; "
                 "uniform PSP stops the column fan-out from dividing the value."
             ),
         }
+        if src_range is not None:
+            result["src_range"] = list(src_range)
+            result["bins_width"] = bins_width
+        if one_hot_id:
+            result["one_hot_area"] = one_hot_id
+            result["verify"] = (
+                "unverified live: hold a known value and confirm exactly one bin per position "
+                "fires on every burst (record_spikes)"
+            )
         if failed:
             result["error"] = "wiring_failed"
             result["failed_steps"] = failed
         return result
+
+    async def _build_one_hot_stage(
+        self,
+        thermo_id: str,
+        name: str,
+        dims: list[int],
+        brain_region_id: str,
+        position: list[int],
+    ) -> dict[str, Any]:
+        """Create the OneHot area and the two Thermo -> OneHot rules (+1 same bin, -1 bin below).
+
+        ``OneHot[z] = Thermo[z] - Thermo[z + 1]``: both mappings use the same axonal delay, so
+        exactly the topmost firing bin survives. Rules are ``[*,*,*]->[?,?,?]`` (+1) and
+        ``[*,*,*]->[?,?,?-1]`` (-1); there is no chain inside either area.
+        """
+        steps: dict[str, Any] = {}
+        pos = list(position) if len(position) == 3 else [0, 0, 0]
+        created = await self.create_cortical_area(
+            name=name,
+            cortical_type="CUSTOM",
+            dimensions=dims,
+            position=[pos[0], pos[1], pos[2] + int(dims[2]) + 2],
+            brain_region_id=brain_region_id,
+        )
+        one_hot_id = created.get("cortical_id") if isinstance(created, dict) else None
+        if not isinstance(one_hot_id, str) or not one_hot_id:
+            return {"error": "create_failed", "detail": created, "steps": steps}
+        thermo = await self.fetch_cortical_area_properties(thermo_id)
+        psp_raw = thermo.get("neuron_post_synaptic_potential") if isinstance(thermo, dict) else None
+        psp = float(psp_raw) if isinstance(psp_raw, (int, float)) and psp_raw > 0 else 1.0
+        steps["one_hot_area"] = await self.update_cortical_area(
+            one_hot_id, value_destination_updates(psp * THRESHOLD_LEVEL_FRACTION)
+        )
+        rules: list[dict[str, Any]] = []
+        for morph_name, row, multiplier in (
+            ("one_hot_same_bin", ONE_HOT_SAME_ROW, 1),
+            ("one_hot_bin_below", ONE_HOT_BELOW_ROW, -1),
+        ):
+            made = await self.create_morphology(morph_name, "patterns", {"patterns": [row]})
+            if isinstance(made, dict) and made.get("error") and not _is_already_exists_error(made):
+                steps[f"morphology_{morph_name}"] = made
+                return {"error": "create_morphology_failed", "detail": made, "steps": steps}
+            rules.append(
+                {
+                    "morphology_id": morph_name,
+                    "morphology_scalar": [1, 1, 1],
+                    "postSynapticCurrent_multiplier": multiplier,
+                    "plasticity_flag": False,
+                    "synaptic_delay_bursts": 1,
+                }
+            )
+        steps["one_hot_mapping"] = await self.update_cortical_mapping(thermo_id, one_hot_id, rules)
+        return {"one_hot_area": one_hot_id, "steps": steps}
 
     async def decode_class_map(
         self, area_id: str, class_count: int, max_pixels: int = 200
@@ -7326,6 +7494,30 @@ class FeagiClient:
             }
         except Exception as e:
             logger.error("resume_burst_engine failed: %s", e)
+            return {"error": str(e)}
+
+    async def step_burst_engine(self, n: int = 1) -> dict[str, Any]:
+        """POST /v1/burst_engine/step - run n bursts while the engine is held."""
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            return {"error": "invalid_n", "message": "n must be an integer >= 1."}
+        try:
+            response = await self._client.post(
+                f"{self.base_url}/v1/burst_engine/step", json={"n": n}
+            )
+            if response.status_code == 200:
+                body = _as_json_dict(response.json())
+                return {"burst_count": body.get("burst_count")}
+            if response.status_code == 409:
+                return {
+                    "error": "not_held",
+                    "message": (
+                        "Step refused: the engine must be held first "
+                        "(call pause_burst_engine) and n must be at least 1."
+                    ),
+                }
+            return {"error": f"HTTP {response.status_code}"}
+        except Exception as e:
+            logger.error("step_burst_engine failed: %s", e)
             return {"error": str(e)}
 
     # ------------------------------------------------------------------
@@ -8885,15 +9077,25 @@ class FeagiClient:
     async def auto_polarity_probe(
         self,
         opu_id: str,
-        sensor_id: str,
-        columns: list[int] | None = None,
+        sensor_id: str | None = None,
+        columns: list[int] | str | None = None,
         intensity_z: int = 5,
         repeats: int = 3,
         settle_ms: int = 400,
         include_mujoco_physics: bool = False,
         controller_id: str = "mujoco",
+        readout: str = "sensor",
+        bursts: int = 5,
+        min_rise: float = 1e-3,
+        detail_path: str | None = None,
+        agent_id: str | None = None,
+        max_listed: int = 25,
+        rest_ms: int = 200,
     ) -> dict[str, Any]:
         """Force-fire each column of an OPU and report the sensor delta it produces.
+
+        ``readout="actuators"`` runs the motor channel check instead (see
+        :meth:`motor_channel_check`): per channel, which MuJoCo actuator's command rose.
 
         For each ``x`` in ``columns``: stimulate ``(x, 0, intensity_z)`` for ``repeats``
         bursts, wait ``settle_ms``, then compare the latest sensor snapshot for
@@ -8929,9 +9131,27 @@ class FeagiClient:
         """
         import asyncio
 
+        if readout == "actuators":
+            return await self.motor_channel_check(
+                opu_id,
+                columns,
+                level_z=intensity_z,
+                bursts=bursts,
+                settle_ms=settle_ms,
+                rest_ms=rest_ms,
+                min_rise=min_rise,
+                controller_id=controller_id,
+                agent_id=agent_id,
+                detail_path=detail_path,
+                max_listed=max_listed,
+            )
+        if readout != "sensor":
+            return {"error": "readout must be 'sensor' or 'actuators'"}
+        if not sensor_id:
+            return {"error": "sensor_id is required when readout is 'sensor'"}
+        sensor_id = str(sensor_id)
         try:
-            cols = list(columns) if columns else [0, 1]
-            cols = [int(c) for c in cols]
+            cols = [0, 1] if not columns or isinstance(columns, str) else [int(c) for c in columns]
 
             async def _sensor_centroid_z() -> float | None:
                 snap = await self.get_sensor_snapshot_last(sensor_id, summary_only=False)
@@ -9014,6 +9234,198 @@ class FeagiClient:
         except Exception as e:
             logger.error("auto_polarity_probe failed: %s", e)
             return {"error": str(e)}
+
+    async def motor_channel_check(
+        self,
+        opu_id: str,
+        columns: list[int] | str | None,
+        *,
+        level_z: int,
+        bursts: int,
+        settle_ms: int,
+        rest_ms: int,
+        min_rise: float,
+        controller_id: str,
+        agent_id: str | None,
+        detail_path: str | None,
+        max_listed: int,
+    ) -> dict[str, Any]:
+        """Force-fire each channel of an OPU and read which actuator command rose.
+
+        Per channel: read the controller's per-actuator command (``measure`` with
+        ``actuators: true``, through :class:`MujocoSceneControl`), hold voxel
+        ``(channel * x_per_channel, 0, level_z)`` firing with :meth:`hold_stimulus` (a FEAGI-side
+        schedule, so the count is exact; at least ``bursts`` bursts and at least
+        ``MOTOR_CHECK_MIN_HOLD_S``), poll the actuator commands while the stimulus is held (a
+        muscle's command drops when its neurons stop firing), read once more after the last burst
+        plus ``settle_ms`` (latched servo targets), and compare the largest rise of every
+        actuator. The expected actuator comes from the registered unit that owns the OPU: only
+        that unit's channel entries are kept (``actuator_name``, else ``channel_name`` /
+        ``friendly_name``), so the large registration is read once and never returned.
+        """
+        try:
+            if isinstance(bursts, bool) or not isinstance(bursts, int) or bursts < 1:
+                return {"error": "bursts must be an integer >= 1"}
+            if isinstance(level_z, bool) or not isinstance(level_z, int) or level_z < 0:
+                return {"error": "intensity_z must be an integer >= 0"}
+            (area_id,), problem = await self._resolve_known_areas(opu_id)
+            if problem:
+                return {"error": problem}
+            record = await self._area_record(area_id)
+            if record is None:
+                return {"error": f"cortical area {area_id} not found"}
+            if str(record.get("cortical_group", "")).upper() != "OPU":
+                return {"error": "the motor channel check applies to OPU areas"}
+            count = channel_count(record)
+            depth = channel_depth(record)
+            if depth is not None and level_z >= depth:
+                return {"error": f"intensity_z {level_z} is outside the channel depth {depth}"}
+            per_device = record.get("cortical_dimensions_per_device")
+            x_step = per_device[0] if isinstance(per_device, list) and per_device else 1
+            x_step = x_step if isinstance(x_step, int) and x_step >= 1 else 1
+            if columns is None or columns == "all":
+                if count is None:
+                    return {"error": "the area does not state its channel count; pass columns"}
+                channels = list(range(count))
+            elif isinstance(columns, list) and columns:
+                channels = [int(c) for c in columns]
+                if any(c < 0 or (count is not None and c >= count) for c in channels):
+                    return {"error": f"columns must be in 0..{(count or 1) - 1}"}
+            else:
+                return {"error": "columns must be 'all' or a non-empty list of channel indices"}
+
+            notes: list[str] = []
+            expected: dict[int, str] = {}
+            try:
+                agents = await self._registration_agents("OPU", agent_id)
+                _, match, _ = resolve_owner(agents, record, None)
+                expected = expected_actuators(match.unit_definition)
+                del agents
+            except RegistrationError as e:
+                notes.append(f"expected actuators unavailable: {e}")
+            if not expected and not notes:
+                notes.append("the registration names no actuator per channel")
+
+            config = await self.get_burst_engine_config()
+            interval = config.get("burst_interval_seconds") if isinstance(config, dict) else None
+            if not isinstance(interval, (int, float)) or interval <= 0:
+                return {"error": "burst_interval_seconds unavailable from the burst engine"}
+
+            control = MujocoSceneControl()
+
+            async def _read_commands() -> dict[str, float] | str:
+                outcome = await control.measure_bodies([], [], controller_id, actuators=True)
+                if not outcome.get("ok"):
+                    return str(outcome.get("error") or "measure failed")
+                result = outcome.get("result")
+                cmds = result.get("actuators") if isinstance(result, dict) else None
+                if not isinstance(cmds, dict) or not cmds:
+                    return "the controller's measure returned no actuators (older controller pack?)"
+                return {str(k): float(v) for k, v in cmds.items()}
+
+            async def _read_commands_checked() -> dict[str, float]:
+                got = await _read_commands()
+                if isinstance(got, str):
+                    raise RuntimeError(got)
+                return got
+
+            first = await _read_commands()
+            if isinstance(first, str):
+                return {"error": "controller_readout_unavailable", "message": first}
+            # Hold long enough to cover the controller's apply latency (and a few reads).
+            hold_bursts = max(bursts, math.ceil(MOTOR_CHECK_MIN_HOLD_S / float(interval)))
+            hold_cap = max(1, math.ceil(STIMULATION_HOLD_MAX_MS / 1000.0 / interval))
+            hold_bursts = min(hold_bursts, hold_cap)
+            actuator_names = sorted(first)
+
+            rows: list[dict[str, Any]] = []
+            for ch in channels:
+                x = ch * x_step
+                row: dict[str, Any] = {"channel": ch, "x": x}
+                try:
+                    await asyncio.sleep(max(0, int(rest_ms)) / 1000.0)
+                    pre = await _read_commands()
+                    if isinstance(pre, str):
+                        raise RuntimeError(pre)
+                    hold = await self.hold_stimulus(
+                        area_id, [[x, 0, level_z]], (hold_bursts - 0.5) * float(interval)
+                    )
+                    if not hold.get("success"):
+                        raise RuntimeError(f"stimulus failed: {hold.get('error')}")
+                    if hold.get("bursts") != hold_bursts:
+                        raise RuntimeError(
+                            f"hold lasted {hold.get('bursts')} bursts, not {hold_bursts}"
+                        )
+                    # Read while the stimulus is still held: a non-latched actuator's command
+                    # falls back when its neurons stop firing, so a read after the hold misses it.
+                    samples = await self._sample_commands_during_hold(
+                        _read_commands, int(hold["end_burst"]), float(interval), hold_bursts
+                    )
+                    await asyncio.sleep(max(0, int(settle_ms)) / 1000.0)
+                    # The settled read keeps the check valid for latched targets.
+                    samples.append(await _read_commands_checked())
+                    deltas = max_command_deltas(pre, samples)
+                    row.update(classify_channel(deltas, expected.get(ch), float(min_rise)))
+                    row["deltas"] = deltas
+                except Exception as e:  # one bad channel must not end the sweep
+                    row.update({"status": "failed", "error": str(e), "expected": expected.get(ch)})
+                rows.append(row)
+
+            reply: dict[str, Any] = {
+                "opu_id": area_id,
+                "readout": "actuators",
+                "controller_id": controller_id,
+                "actuator_count": len(actuator_names),
+                "stimulus": {
+                    "level_z": level_z,
+                    "bursts": bursts,
+                    "burst_interval_seconds": interval,
+                },
+                "min_rise": min_rise,
+                **compact_reply(rows, max_listed),
+            }
+            if notes:
+                reply["notes"] = notes
+            if detail_path:
+                matrix = build_matrix(actuator_names, rows)
+                try:
+                    out_path = Path(detail_path).expanduser()
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text(json.dumps({**reply, **matrix}))
+                    reply["detail_path"] = str(out_path)
+                except OSError as e:
+                    reply["detail_error"] = f"could not write detail_path: {e}"
+            return reply
+        except Exception as e:
+            logger.error("motor_channel_check failed: %s", e)
+            return {"error": str(e)}
+
+    async def _sample_commands_during_hold(
+        self, read: Any, end_burst: int, interval: float, bursts: int
+    ) -> list[dict[str, float]]:
+        """Read the actuator commands repeatedly until the burst counter passes ``end_burst``."""
+        deadline = time.monotonic() + (bursts + 5) * interval * 2.0 + 2.0
+        samples: list[dict[str, float]] = []
+        while time.monotonic() < deadline:
+            got = await read()
+            if isinstance(got, str):
+                raise RuntimeError(got)
+            samples.append(got)
+            counter = (await self.get_burst_counter()).get("burst_counter")
+            if isinstance(counter, int) and counter > end_burst:
+                return samples
+        raise RuntimeError("timed out waiting for the stimulus schedule to finish")
+
+    async def _wait_past_burst(self, end_burst: int, interval: float, bursts: int) -> None:
+        """Poll the burst counter until it passes ``end_burst`` (bounded by a timeout guard)."""
+        deadline = time.monotonic() + (bursts + 5) * interval * 2.0 + 2.0
+        poll_s = min(max(interval / 4.0, 0.002), 0.05)
+        while time.monotonic() < deadline:
+            counter = (await self.get_burst_counter()).get("burst_counter")
+            if isinstance(counter, int) and counter > end_burst:
+                return
+            await asyncio.sleep(poll_s)
+        raise RuntimeError("timed out waiting for the stimulus schedule to finish")
 
     # ------------------------------------------------------------------
     # Controller bridge discovery
