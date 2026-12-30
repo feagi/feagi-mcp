@@ -341,6 +341,17 @@ class TestBurstEngineControl:
         assert result == {"burst_counter": 12345}
 
     @pytest.mark.asyncio
+    async def test_get_burst_counter_reads_the_object_of_the_new_core(self, mock_client):
+        mock_client._client.get.return_value = _ok({"burst_count": 12345})
+        assert await mock_client.get_burst_counter() == {"burst_counter": 12345}
+
+    @pytest.mark.asyncio
+    async def test_get_burst_counter_reports_an_unknown_reply(self, mock_client):
+        mock_client._client.get.return_value = _ok({"something_else": 1})
+        result = await mock_client.get_burst_counter()
+        assert "burst_counter" not in result and "error" in result
+
+    @pytest.mark.asyncio
     async def test_get_burst_engine_config(self, mock_client):
         mock_client._client.get.return_value = _ok(
             {
@@ -479,9 +490,10 @@ class TestNeuronInspection:
                 "short_term_neuron_count": 1,
                 "long_term_neuron_count": 2,
                 "total_memory_neuron_ids": 3,
-                "memory_neuron_ids": [50000001, 50000002, 50000003],
+                "memory_neuron_ids": [],
+                "memories": [{"number": n, "is_long_term": n > 1} for n in range(1, 4)],
                 "page": 0,
-                "page_size": 50,
+                "page_size": 32,
                 "has_more": False,
             }
         )
@@ -489,20 +501,29 @@ class TestNeuronInspection:
         result = await mock_client.list_memory_neurons("bWVtb3J5")
 
         assert result["long_term_neuron_count"] == 2
-        assert result["memory_neuron_ids"] == [50000001, 50000002, 50000003]
+        assert "memory_neuron_ids" not in result
         call = mock_client._client.get.call_args
         assert call.args[0].endswith("/v1/cortical_area/memory")
         assert call.kwargs["params"] == {
             "cortical_id": "bWVtb3J5",
             "page": "0",
-            "page_size": "50",
+            "page_size": "32",
         }
 
     @pytest.mark.asyncio
-    async def test_list_memory_neurons_detail_flag_is_sent_only_when_set(self, mock_client):
-        mock_client._client.get.return_value = _ok({"memory_neuron_ids": []})
-        await mock_client.list_memory_neurons("bWVtb3J5", detail=True)
-        assert mock_client._client.get.call_args.kwargs["params"]["detail"] == "true"
+    async def test_list_memory_neurons_full_page_stays_small(self, mock_client):
+        memory = {
+            "number": 10**12,
+            "is_long_term": False,
+            "times_recalled": 10**6,
+            "bursts_since_last_recall": 10**6,
+            "bursts_since_formed": 10**6,
+            "bursts_left": 10**6,
+        }
+        mock_client._client.get.return_value = _ok({"memories": [memory] * 32})
+        result = await mock_client.list_memory_neurons("bWVtb3J5")
+        assert len(result["memories"]) == 32 and len(json.dumps(result)) < 20_000
+        assert (await mock_client.list_memory_neurons("bWVtb3J5", page_size=33))["error"]
 
     @pytest.mark.asyncio
     async def test_delete_memory_neurons_sends_body_and_validates(self, mock_client):
@@ -528,35 +549,26 @@ class TestNeuronInspection:
         mock_client._client.get.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_inspect_memory_neuron_returns_lifecycle_and_synapses(self, mock_client):
+    async def test_inspect_memory_neuron_names_area_and_number(self, mock_client):
         mock_client._client.get.return_value = _ok(
             {
-                "neuron_id": 50000001,
-                "cortical_idx": 16,
                 "cortical_id": "bWVtb3J5",
-                "pattern_hash": 1234,
-                "is_longterm_memory": True,
-                "activation_count": 7,
-                "outgoing_synapse_count": 1,
-                "incoming_synapse_count": 1,
-                "outgoing_synapses": [{"target_neuron_id": 50000002, "weight": 1.5}],
-                "incoming_synapses": [{"source_neuron_id": 50000003, "weight": 0.75}],
+                "memory": {"number": 7, "is_long_term": True},
+                "outgoing": [{"link_count": 1, "links": [{"number": 2, "weight": 1.5}]}],
             }
         )
 
-        result = await mock_client.inspect_memory_neuron(50000001)
+        result = await mock_client.inspect_memory_neuron("bWVtb3J5", 7, page=1)
 
-        assert result["is_longterm_memory"] is True
-        assert result["outgoing_synapses"][0]["weight"] == 1.5
+        assert result["memory"]["number"] == 7
         call = mock_client._client.get.call_args
         assert call.args[0].endswith("/v1/connectome/memory_neuron")
-        assert call.kwargs["params"] == {"neuron_id": "50000001"}
+        assert call.kwargs["params"] == {"cortical_id": "bWVtb3J5", "number": "7", "page": "1"}
 
     @pytest.mark.asyncio
-    async def test_inspect_memory_neuron_rejects_invalid_id(self, mock_client):
-        result = await mock_client.inspect_memory_neuron(0)
-
-        assert result["error"] == "neuron_id must be a positive integer"
+    async def test_inspect_memory_neuron_rejects_invalid_arguments(self, mock_client):
+        for args in (("bWVtb3J5", 0), (" ", 1), ("bWVtb3J5", 1, -1)):
+            assert (await mock_client.inspect_memory_neuron(*args))["error"]
         mock_client._client.get.assert_not_called()
 
     @pytest.mark.asyncio

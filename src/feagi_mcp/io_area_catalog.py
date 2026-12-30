@@ -1,4 +1,4 @@
-"""Compact IPU/OPU catalog for MCP (local decode, no per-area inspect).
+"""Compact IPU/OPU catalog for MCP (from the area list, no per-area inspect).
 
 ``list_ipu_areas_with_metadata`` only knows a handful of 4-char types and attaches
 purpose/capabilities text per area, so encoder IPUs (``ipro``, ``imis``, ``isvm``)
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from feagi_mcp.cortical_id_decode import decode_cortical_id_interpretation
+from feagi_mcp.cortical_id_decode import io_area_fields
 
 _IO_KIND_ALIASES = {
     "ipu": "ipu",
@@ -124,13 +124,12 @@ def _area_io_group(area: dict[str, Any]) -> str | None:
 
 
 def project_io_area_compact_row(area: dict[str, Any]) -> dict[str, Any]:
-    """One compact I/O row: id, name, decoded subtype, dimensions, dev_count."""
+    """One compact I/O row: id, name, subtype, dimensions, dev_count."""
     cortical_id = area.get("cortical_id")
     if not isinstance(cortical_id, str) or not cortical_id.strip():
         fallback = area.get("cortical_id_s")
         cortical_id = fallback if isinstance(fallback, str) else ""
     cortical_id = str(cortical_id).strip()
-    decoded = decode_cortical_id_interpretation(cortical_id) if cortical_id else {"ok": False}
     name = ""
     for key in ("cortical_name", "name", "friendly_name"):
         raw = area.get(key)
@@ -141,22 +140,14 @@ def project_io_area_compact_row(area: dict[str, Any]) -> dict[str, Any]:
     per_device = extract_per_device_dimensions(area)
     dev_count = extract_dev_count(area)
     io_group = _area_io_group(area)
-    subtype = None
-    unit_index = None
-    subunit_index = None
+    fields = io_area_fields(area)
     io_kind = io_group
-    if decoded.get("ok") is True:
-        subtype = decoded.get("subtype_4char")
-        unit_index = decoded.get("cortical_unit_index")
-        subunit_index = decoded.get("cortical_subunit_index")
-        decoded_kind = decoded.get("io_kind")
-        if decoded_kind == "sensory":
-            io_kind = "ipu"
-        elif decoded_kind == "motor_output":
-            io_kind = "opu"
     record_subtype = area.get("cortical_subtype")
-    if subtype is None and isinstance(record_subtype, str) and record_subtype.strip():
+    subtype = None
+    if isinstance(record_subtype, str) and record_subtype.strip():
         subtype = record_subtype.strip()
+    unit_index = fields.get("cortical_unit_index")
+    subunit_index = fields.get("cortical_subunit_index")
     return {
         "cortical_id": cortical_id or None,
         "name": name,

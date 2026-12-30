@@ -6,6 +6,7 @@ channel 0, one of which also inhibits the area; channel 1 has no writer.
 
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from feagi_mcp import motor_channel_explain as mce
@@ -21,6 +22,7 @@ from tests.io_fixtures import (
     opu_area,
     registration,
 )
+from tests.paged_ledger import PagedLedger
 
 
 def rule(psc: float) -> dict:
@@ -196,6 +198,22 @@ async def test_burst_with_no_channel_voxel_fired_has_no_command() -> None:
     ledger(fake)
     view = (await fake.client().explain_motor_channel(OPU_ID, 0, burst=96))["at_burst"]
     assert view["command"] is None and "no voxel" in view["note"]
+
+
+async def test_burst_older_than_the_first_page_is_read() -> None:
+    fires = {"a": {12: [[0, 0, 1]]}, "b": {}}
+
+    class Tracked(PagedLedger):
+        def handler(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("areas_window_config"):
+                return httpx.Response(200, json={"areas": {"a": 30, "b": 30}})
+            return super().handler(request)
+
+    fake = Tracked(["a", "b"], 40, fires, room=10)
+    frames, problem = await mce._tracked_frames(fake.client(), ["a", "b"], 12)
+    assert problem is None
+    assert frames["a"][12] == [[0, 0, 1]] and frames["b"][12] == []
+    assert [r.get("since") for r in fake.requests] == ["12"]  # nothing past that burst is read
 
 
 async def test_lint_warns_for_the_unarbitrated_pair_of_writers() -> None:

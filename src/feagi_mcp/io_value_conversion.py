@@ -1,7 +1,7 @@
 """Convert between an I/O channel's z bin, fraction and physical value (local, no HTTP).
 
 The bin <-> fraction rule is FEAGI's own coder, reached through the registered unit's
-:class:`~feagi_mcp.percentage_coding.UnitCoding` (``feagi_rust_py_libs`` bindings); this module
+:class:`~feagi_mcp.percentage_coding.UnitCoding` (``feagi_python_ffi`` bindings); this module
 never restates the arithmetic. The physical value comes only from the channel's registered
 ``physical_range``; a channel that states none reports unit ``unknown`` and value ``null``.
 """

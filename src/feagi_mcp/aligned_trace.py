@@ -216,6 +216,12 @@ async def record_aligned_trace_window(
         sleep=sleep,
         clock=clock,
     )
+    if stats["polls"] and stats["fire_queue_errors"] == stats["polls"]:
+        return {
+            "error": "fire_queue_unavailable",
+            "message": "FEAGI's firing data could not be read, so nothing was recorded.",
+            **stats,
+        }
     identifier = trace_id or uuid.uuid4().hex[:12]
     path = write_trace(rows, trace_dir or resolve_trace_dir(), identifier).resolve()
     bursts = [row["burst"] for row in rows]

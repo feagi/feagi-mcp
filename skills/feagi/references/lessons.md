@@ -49,7 +49,7 @@ the plots. If the metric cannot be measured with existing tools, that is the fir
 of the task, not a script to write. After each stage, measure again with the same window
 length and compare numbers; and after every controller restart run
 `check_live_state_drift()` before trusting the next measurement, because re-registration
-reverts live area widths and the burst rate silently.
+reverts live area widths and the neural step rate silently.
 
 ## Sizing facts
 
@@ -152,10 +152,9 @@ Full method: [behavior-design.md](behavior-design.md).
   per area, silent bursts included, subscribed on first read (window = `bursts` asked for,
   max 2000 per read), released after. FEAGI keeps one subscription per area and DELETE removes
   it outright; two recorders on one area in separate processes can drop each other's.
-- **A held stimulus belongs inside the burst loop.** Posting from a client, on a wall-clock
-  schedule or by polling the burst counter, loses or doubles bursts at high burst rates.
-  `hold_stimulus` therefore starts one bounded repeating stimulus schedule that FEAGI fires and
-  ends itself; read what fired with `record_spikes`.
+- **A stimulus call is not a fired burst.** Stimuli are sent from outside FEAGI, one call per
+  burst, and nothing is sent twice, so at high neural step rates fewer bursts can fire than calls
+  were sent. Read what fired with `record_spikes`; never count `calls_sent` as firing.
 - **FEAGI does not report burst duration or missed bursts.** `avg_burst_time_ms` is hard-coded
   0.0 and `actual_frequency_hz` echoes the target. `get_runtime_metrics(measure_s=...)` compares
   the burst counter with the wall clock; one 1 s sample on a live 200 Hz run read 183 bursts

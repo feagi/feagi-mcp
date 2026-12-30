@@ -1,16 +1,16 @@
-# Burst rate, measuring behavior, and falls
+# Neural step rate, measuring behavior, and falls
 
 Part 2 of 2. Agents, joints, simulator ground truth, scene settings, asset packs: [embodiment.md](embodiment.md).
 
 ## Contents
 
-- Choosing the burst rate
+- Choosing the neural step rate
 - Measuring behavior
 - Death and falls
 
-## Choosing the burst rate
+## Choosing the neural step rate
 
-The burst rate is a design choice tied to the body, never a default. Studio defaults to
+The neural step rate is a design choice tied to the body, never a default. Studio defaults to
 10 Hz (`burst_engine_timestep` 0.1) and the genome's value overrides it; neither knows the
 robot.
 
@@ -93,9 +93,9 @@ experiment (`_experiment.state` is `running`).
 - For joint trajectories over time without brain alignment, the Studio tools
   `record_embodiment_trace` and `run_embodiment_trial` remain the right choice.
 
-## Stimulus presentation and reading at high burst rates
+## Stimulus presentation and reading at high neural step rates
 
-At high burst rates `run_stimulus_protocol` posts land about every other burst and its reads miss bursts (measured once at 200 Hz). For burst-exact presentation use `schedule_stimulus`; for burst-exact reading use `record_spikes`.
+At high neural step rates `run_stimulus_protocol` posts land about every other burst and its reads miss bursts (measured once at 200 Hz). `schedule_stimulus` and `hold_stimulus` send one call per burst and a call can miss its burst too; read what fired with `record_spikes`, which is burst-exact.
 
 ## Death and falls
 
@@ -119,7 +119,7 @@ Every area argument of every area tool (`area_id`, `src_area`, `cortical_id`, `a
   - `port_in_window=[{"port": "Gate", "phase_area": "Phase", "bins": "3..7", "lag": 0}]`
   - `window_counts=[{"area": "Reset", "phase_area": "Phase", "bins": "3..7"}]` (`phase_area` and `bins` are required)
   - `duty={"area": "Port", "phase_area": "Phase", "bins": 12}`
-- `schedule_stimulus(entries=[{"burst_offset": 0, "stimuli": [{"area_id": "Gate", "coordinates": [[0, 0, 0]]}]}])`: offset 0 is the next burst; all areas of one entry fire on the same burst. Optional `repeat_period_bursts` (> the largest offset) replays the entries at offset + k*period until cancelled. The result has `schedule_id`, the burst range `start_burst` and `end_burst` (null when repeating), and entry counts (`entries`, `scheduled`, `verified`, `mismatched`). The per-entry `applied_potentials` list is left out; `detail=True` writes it to `detail_path`. Hold an area on: one entry at offset 0 with `repeat_period_bursts=1`, stop it with `cancel_stimulus`.
-- `cancel_stimulus(schedule_id=3)` drops entries not yet fired, and ends a repeating schedule (404 once finished).
-- `get_stimulus_schedule()` lists active schedules: ids, burst range, remaining entries, `next_burst`, and `repeat: {period_bursts}` for repeating ones.
+- `schedule_stimulus(entries=[{"burst_offset": 0, "stimuli": [{"area_id": "Gate", "coordinates": [[0, 0, 0]]}]}])`: offsets count the server's burst periods; the areas of one entry go in one call (one per distinct `potential`). `repeat_period_bursts` (> the largest offset) replays the entries and needs `repeat_bursts`. Hold an area on for N bursts: offset 0, `repeat_period_bursts=1`, `repeat_bursts=N`.
+- `cancel_stimulus(schedule_id=3)` ends one; with no argument it ends all of this server's. Ending a stimulus doesn't always stop a wheel or joint. Pausing the brain ends its control, but the body's controller has to stop the body.
+- `get_stimulus_schedule()` lists this server's stimuli: `triggers_left`, `calls_sent` (not confirmed fired), and for ended ones why.
 - `get_cortical_map_detailed(cortical_id="Gate", compact=true)` keeps only the mappings where that area is source or destination (no argument: the whole map).

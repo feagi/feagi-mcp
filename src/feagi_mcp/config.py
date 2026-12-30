@@ -21,6 +21,13 @@ class FeagiMcpConfig(BaseSettings):
     host: str = "localhost"
     port: int = 8000
     timeout_seconds: float = 30.0
+    #: How long ``load_genome_from_file`` keeps polling FEAGI health after the upload
+    #: request itself timed out. FEAGI keeps building server-side (its own build
+    #: timeout is 300 s), so this matches it. Override with
+    #: ``FEAGI_GENOME_UPLOAD_CONFIRM_TIMEOUT_SECONDS``.
+    genome_upload_confirm_timeout_seconds: float = 300.0
+    #: Poll interval for that post-check. ``FEAGI_GENOME_UPLOAD_CONFIRM_INTERVAL_SECONDS``.
+    genome_upload_confirm_interval_seconds: float = 5.0
     #: Short probe used by ``diagnose_feagi_runtime`` so a dead FEAGI process
     #: does not consume ``timeout_seconds``. Override with
     #: ``FEAGI_PROBE_TIMEOUT_SECONDS``.

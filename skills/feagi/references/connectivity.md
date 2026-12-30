@@ -105,7 +105,7 @@ Used by `update_cortical_mapping(src_area, dst_area, mapping_rules)`:
 - `postSynapticCurrent_multiplier`: synapse gain. The input a neuron receives is source PSP x multiplier, and the multiplier can be fractional. Negative values inhibit. The alias `psc_multiplier` was dropped on save before the feagi-core fix; it is now normalized, but write the full key.
   `apply_connectivity_rule()` and `build_reflex_mapping()` truncate fractions (0.5 becomes 0,
   which silences the edge), so balance excitation with destination thresholds instead.
-- `morphology_scalar`: stretches the pattern per axis.
+- `morphology_scalar`: only `[1, 1, 1]` is accepted.
 - `synaptic_delay_bursts`: axonal delay in bursts, at least 1 (FEAGI rejects 0).
 - Plasticity fields are covered in [memory-and-plasticity.md](memory-and-plasticity.md).
   `ltp_multiplier` and `ltd_multiplier` are 8-bit signed (-128 to 127).

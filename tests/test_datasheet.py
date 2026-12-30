@@ -24,7 +24,6 @@ from feagi_mcp.datasheet import (
     missing_mandatory_keys,
     validate_author_fields,
 )
-from feagi_mcp.io_cortical_id_encode import encode_io_cortical_id
 
 
 def _doc() -> dict[str, Any]:
@@ -225,17 +224,27 @@ def test_live_area_projection() -> None:
 
 
 def _io_live(variant: str = "percentage", **over: Any) -> dict[str, Any]:
-    cid = encode_io_cortical_id(
-        "ipro", variant=variant, framing="absolute", positioning="linear", unit_index=0
-    )["cortical_id"]
+    signage, kind = {
+        "percentage": ("Percentage Unsigned", "Percentage"),
+        "signed_percentage": ("Percentage Signed", "SignedPercentage"),
+        "misc": ("Misc", None),
+        "boolean": ("Boolean", None),
+        "cartesian_plane": ("Cartesian Plane", None),
+    }[variant]
     props: dict[str, Any] = {
+        "cortical_group": "IPU",
+        "cortical_subtype": "ipro",
+        "coding_signage": signage,
         "cortical_dimensions": {"x": 6, "y": 2, "z": 10},
         "dev_count": 3,
         "encoding_type": "Absolute",
         "encoding_format": "Linear",
     }
     props.update(over)
-    return live_area_from_properties(props, cid)
+    live = live_area_from_properties(props)
+    if kind is not None:  # the server fills a percentage kind from the cortical template
+        live["kind"] = kind
+    return live
 
 
 _IO_ROW: dict[str, Any] = {

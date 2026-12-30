@@ -21,9 +21,9 @@ depth and decoded fraction, from FEAGI's own coder and the agent's registration.
 - The template fixes the shape and which axes can be edited (an axis whose template minimum
   equals its maximum is locked). Device count repeats the per-device width along X; height and
   depth stay one device's size. Channel `c` of a `w`-wide device starts at `x = c * w`.
-- The coding (data type, absolute or incremental, linear or fractional) is part of the
-  cortical ID, so changing it changes the ID. Bind areas with `compute_io_cortical_id()` /
-  `create_io_area_for_unit()` ([concepts.md](concepts.md#cortical-area-ids)).
+- The coding (data type, absolute or incremental, linear or fractional) is part of the area;
+  read it from the record (`coding_signage`, `encoding_type`, `encoding_format`). Create areas
+  with `create_io_area_for_unit()` ([concepts.md](concepts.md#cortical-area-ids)).
 - The controller must use the same map; a signed command does not match an unsigned area.
 - Read shapes and defaults from `get_cortical_template()` and the live area.
 

@@ -682,6 +682,9 @@ class TestConnectivityRuleIntelligence:
         mock_client.create_morphology = AsyncMock(return_value={"success": True})
         mock_client.get_cortical_mapping = AsyncMock(return_value={"rules": []})
         mock_client.update_cortical_mapping = AsyncMock(return_value={"success": True})
+        mock_client.fetch_cortical_area_properties = AsyncMock(
+            return_value={"cortical_subtype": "opse", "subunit_id": 0}
+        )
         out = await mock_client.build_reflex_mapping(
             src_area_id="src",
             dst_area_id="b3BzZQEAAAA=",

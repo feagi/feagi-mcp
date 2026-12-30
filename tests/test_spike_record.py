@@ -50,7 +50,12 @@ class FakeLedger:
     async def release_fire_history(self, area_ids: list[str]) -> None:
         self.released.append(list(area_ids))
 
-    async def get_fire_history(self, area_ids: list[str], bursts: int) -> dict[str, Any]:
+    async def get_fire_history(
+        self,
+        area_ids: list[str],
+        bursts: int,
+        since: int | None = None,  # noqa: ARG002
+    ) -> dict[str, Any]:
         self.history_calls.append((list(area_ids), bursts))
         cur = self.counter
         areas = {}
@@ -329,7 +334,12 @@ async def test_background_record_spikes_cancel_returns_partial_result() -> None:
 
 async def test_fire_kind_in_summary_and_csv(tmp_path: Any) -> None:
     class KindLedger(FakeLedger):
-        async def get_fire_history(self, area_ids: list[str], bursts: int) -> dict[str, Any]:
+        async def get_fire_history(
+            self,
+            area_ids: list[str],
+            bursts: int,
+            since: int | None = None,  # noqa: ARG002
+        ) -> dict[str, Any]:
             payload = await super().get_fire_history(area_ids, bursts)
             payload["fire_kind_names"] = {"0": "stdp_eligible", "1": "episodic_memory"}
             for entry in payload["areas"].values():
@@ -527,7 +537,12 @@ class HistoryLedger(FakeLedger):
         self.window = window
         self.floor = floor
 
-    async def get_fire_history(self, area_ids: list[str], bursts: int) -> dict[str, Any]:
+    async def get_fire_history(
+        self,
+        area_ids: list[str],
+        bursts: int,
+        since: int | None = None,  # noqa: ARG002
+    ) -> dict[str, Any]:
         payload = await super().get_fire_history(area_ids, bursts)
         cur = payload["current_burst"]
         for entry in payload["areas"].values():

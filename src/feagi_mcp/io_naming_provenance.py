@@ -9,8 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from feagi_mcp.cortical_id_decode import decode_cortical_id_interpretation
-
 SAMPLE_CHANNEL_LIMIT = 8
 CATCH_ALL_GROUP_NAME = "ungrouped"
 
@@ -100,6 +98,9 @@ def summarize_motor_groups_from_registrations(
                 ):
                     sample_names.append(sample)
             friendly_name = _nonempty_str(meta.get("friendly_name"))
+            if friendly_name and not bundle_ids:
+                # FEAGI no longer keeps bundle_id; the unit carries the same name
+                bundle_ids.append(friendly_name)
             unit_index = meta.get("cortical_unit_index")
             is_catch_all = (
                 friendly_name == CATCH_ALL_GROUP_NAME or CATCH_ALL_GROUP_NAME in bundle_ids
@@ -156,17 +157,12 @@ def build_area_naming_explanation(
     agent_groups: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Compose the compact explain_cortical_area_naming payload."""
-    interpretation = decode_cortical_id_interpretation(cortical_id)
     area_record = area if isinstance(area, dict) else {}
     name = _nonempty_str(area_record.get("cortical_name")) or _nonempty_str(area_record.get("name"))
     subunit_id = area_record.get("subunit_id")
-    if not isinstance(subunit_id, int):
-        decoded_sub = interpretation.get("cortical_subunit_index")
-        subunit_id = decoded_sub if isinstance(decoded_sub, int) else None
     unit_id = area_record.get("unit_id")
     if not isinstance(unit_id, int):
-        decoded_unit = interpretation.get("cortical_unit_index")
-        unit_id = decoded_unit if isinstance(decoded_unit, int) else None
+        unit_id = area_record.get("group_id")
     encoding = _nonempty_str(area_record.get("encoding_type")) or _nonempty_str(
         area_record.get("coding_behavior")
     )
@@ -194,7 +190,6 @@ def build_area_naming_explanation(
             "encoding": encoding,
             "dev_count": area_record.get("dev_count"),
         },
-        "id_layout": interpretation,
         "name_parts": title_parts,
         "matching_groups": matched,
         "naming_cause": compose_naming_cause(

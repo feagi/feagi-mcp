@@ -25,7 +25,7 @@ pressure, reflexes, learning.
   hand-computed targets standing in for feedback.
 - **Metrics** are behavior first: stays up, which feet touch, hold time, recovery. If the Trainer
   lacks an engineering number such as centre of mass, try a behavioral measure before adding it.
-- **Physics** may inform reasoning (fall time sets the burst rate), but a model's output is not the
+- **Physics** may inform reasoning (fall time sets the neural step rate), but a model's output is not the
   design.
 - **Exception:** only when the project requires it or a very strong reason exists. Say which
   principle it departs from and give the bio-inspired alternative; the user decides.
@@ -52,12 +52,12 @@ Work from the behavior down, never from the synapses up.
 Answer these on paper before the first edit.
 
 - **Fastest dynamic of the body.** A balancing body falls with `tau = sqrt(h/g)`, h = centre
-  of mass height. A reaching arm has its joint settling time. This sets the burst rate.
+  of mass height. A reaching arm has its joint settling time. This sets the neural step rate.
 - **Is the start pose statically stable?** If it is, a do-nothing brain survives and
   survival time says nothing. If it is not, the brain must act within one fall time.
 - **Loop delay in bursts.** Hops from sensor to motor plus transport. Convert to seconds and
   compare to the fastest dynamic; see
-  [embodiment-burst-measuring.md](embodiment-burst-measuring.md#choosing-the-burst-rate).
+  [embodiment-burst-measuring.md](embodiment-burst-measuring.md#choosing-the-neural-step-rate).
 - **Corrections per axis.** List which axes need a correction (a pitch axis, a roll axis)
   and in which direction the actuator must move to oppose each error. Measure the direction
   with a small joint move; do not assume it.
@@ -168,7 +168,7 @@ This section is about the absolute servo area. An incremental area instead integ
 
 1. `get_brain_regions()`: list regions and their inputs and outputs.
 2. Name the outcome metric; take a baseline with `measure_balance()` or `run_embodiment_trial`.
-3. Derive the burst rate from the body's fastest dynamic and loop depth.
+3. Derive the neural step rate from the body's fastest dynamic and loop depth.
 3b. Check actuator authority against that dynamic: the controller's servo slew
    (`incremental_step_ratios` x joint range per second for absolute targets) and the model's
    servo gains must let a correction travel farther than the fall does in tau/2. If not, raise

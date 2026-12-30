@@ -1,6 +1,6 @@
 # Robots, simulators, and embodiment
 
-Part 1 of 2: agents, joints, simulator ground truth, scene settings, asset packs. Burst rate, measuring behavior, death and falls: [embodiment-burst-measuring.md](embodiment-burst-measuring.md).
+Part 1 of 2: agents, joints, simulator ground truth, scene settings, asset packs. Neural step rate, measuring behavior, death and falls: [embodiment-burst-measuring.md](embodiment-burst-measuring.md).
 
 ## Contents
 
@@ -142,7 +142,7 @@ Settings dialog. They are not cortical areas and not asset-pack XML.
   or `io_mode=geometry` (mesh only).
 - `configure_mujoco_scene(action="save_mujoco_general", ...)` with `controllerLoopRateHz`
   sets how often the embodiment reads sensors and applies commands on the **next** launch. It
-  does not change the physics timestep or the FEAGI burst rate.
+  does not change the physics timestep or the neural step rate.
 - Saved MuJoCo scene settings are per robot (embodiment) within an experiment: settings saved
   for one robot do not apply to another robot in the same experiment.
 - A missing control URL: ask the user to restart the MuJoCo controller. Never invent MJCF.

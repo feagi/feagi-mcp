@@ -40,7 +40,7 @@ guessing.
    status, and any pending amalgamation. If it fails, go to
    [references/debugging.md](references/debugging.md) and call `diagnose_feagi_runtime()`.
 3. `check_live_state_drift()` when a robot or simulator is involved: it lists live state
-   that no longer matches the genome or the controller (area dimensions, burst rate, agent
+   that no longer matches the genome or the controller (area dimensions, neural step rate, agent
    id, IPU widths) with the call that restores each. Re-apply what you need before building.
 4. Pull only what the request needs. Prefer filtered, compact tools (see "Keep responses
    small" below).
@@ -62,9 +62,9 @@ guessing.
 | "robot", "simulator", "embodiment", "controller" | **Agent** registered with FEAGI | `get_registered_agents()`, `get_agent_device_registrations()` |
 | "neuromodulator", "dopamine-like signal" | **Modulator**: a typed signal with a 1x1x1 driver area | `list_modulators()`, `list_modulator_types()` |
 
-Cortical area IDs are 8-byte values sent as base64 strings (for example ending in `=`). The
-first byte names the kind: `i` IPU, `o` OPU, `c` CUSTOM, `m` MEMORY, `_` core. Decode any ID
-locally with `interpret_cortical_id()`. Details: [references/concepts.md](references/concepts.md).
+Cortical area IDs are 8-byte values sent as URL-safe base64 strings (ending in `=`). Do not read
+anything from an ID: the kind, subtype, unit and subunit are in the area record
+(`interpret_cortical_id()`). Details: [references/concepts.md](references/concepts.md).
 
 ## Rules
 
@@ -120,9 +120,9 @@ locally with `interpret_cortical_id()`. Details: [references/concepts.md](refere
     mapping contract is a mistake in the plan, not a gap. Cap each goal at a few
     adjustment rounds without a passing check; past that, present options instead of trying
     a new mechanism.
-11. **Derive the burst rate from the body.** Before embodiment behavior work, set it from
+11. **Derive the neural step rate from the body.** Before embodiment behavior work, set it from
     the body's fastest dynamic and the loop depth (see
-    [references/embodiment-burst-measuring.md](references/embodiment-burst-measuring.md#choosing-the-burst-rate)); never
+    [references/embodiment-burst-measuring.md](references/embodiment-burst-measuring.md#choosing-the-neural-step-rate)); never
     keep the default for any embodiment work. Changing it is one call,
     `set_burst_engine_frequency(frequency_hz)`. The return is the confirmation.
 12. **Go through Studio when it is running.** With Neurorobotics Studio open, call FEAGI
@@ -204,7 +204,7 @@ independent calls together in one turn, and never poll physics or logs in a loop
 | Modulators: excitability, gain, gating, learning phases, `memory.formation` (stop new memories forming) | `list_modulator_types()`, `create_modulator()`, `modulator_usage()` | [modulators.md](references/modulators.md), [memory.formation](references/memory-and-plasticity.md) |
 | Test or debug signal flow, a silent output, a dead FEAGI | `probe_area_response()`, `trace_signal_path()`, `diagnose_feagi_runtime()` | [debugging.md](references/debugging.md), [drift, learning, runtime failure](references/debugging-runtime.md) |
 | Every burst of an area's firing, or a stimulus held on every burst for a set time | `record_spikes()`, `hold_stimulus()` | [debugging.md](references/debugging.md#record-every-burst-and-hold-a-stimulus) |
-| Change the burst frequency | `set_burst_engine_frequency(frequency_hz)` once. The return confirms it | [embodiment-burst-measuring.md](references/embodiment-burst-measuring.md#choosing-the-burst-rate) |
+| Change the burst frequency | `set_burst_engine_frequency(frequency_hz)` once. The return confirms it | [embodiment-burst-measuring.md](references/embodiment-burst-measuring.md#choosing-the-neural-step-rate) |
 | How a sensor or motor value maps to voxels (linear, fractional, signed, absolute, incremental servo, IMU, vision, audio, text) | `convert_io_value()`, `get_cortical_template()`, `get_agent_device_registrations()` | [io-encodings.md](references/io-encodings.md) |
 | Robots, joints, MuJoCo scenes, simulator assets | `get_registered_agents()`, `get_agent_joint_map()`, `get_mujoco_scene_config()` | [embodiment.md](references/embodiment.md) |
 | Measure robot behavior (balance, episodes, brain-to-body timing) | `measure_balance()`, `record_aligned_trace()` | [embodiment-burst-measuring.md](references/embodiment-burst-measuring.md#measuring-behavior) |
@@ -226,7 +226,7 @@ orchestration patterns and the worked designs ship with Neurorobotics Studio (`b
 skill).
 
 1. Intake: the goal as a number with a baseline, what must never happen (safety), the body's
-   facts and the burst rate derived from it.
+   facts and the neural step rate derived from it.
 2. Hub first (step 0 of "Build a circuit"); keep what fits a module, record the ancestry.
 3. Decompose into one region per function, with an interface contract table per port. Show the
    block view ([genome-design-template.md](references/genome-design-template.md "Diagrams through the design")).
@@ -243,7 +243,7 @@ skill).
 ### Teach or fix a robot behavior
 
 1. Task analysis: the body's fastest dynamic, whether the start pose is stable, loop delay in
-   bursts, the axes to correct and their direction. Set the burst rate from it.
+   bursts, the axes to correct and their direction. Set the neural step rate from it.
 2. Name the outcome metric and take a baseline (`measure_balance()`, `run_embodiment_trial`).
 3. Test each region as a black box: full brain, each region muted, pose only, plus a push in
    each direction. Record sign, gain and lag.
@@ -302,7 +302,9 @@ skill).
    smallest dimensions that do the job (often `[1, 1, 1]` for logic).
 4. Wire each remaining edge (next workflow), then verify with `probe_area_response()`. Drive
    inputs with `hold_stimulus(area, voxels, duration_s)` (returns at once; cancel it with
-   `cancel_stimulus(schedule_id=hold_id)`) or `schedule_stimulus` for burst-exact pulses.
+   `cancel_stimulus(schedule_id=hold_id)`) or `schedule_stimulus` for timed pulses. Ending a
+   stimulus doesn't always stop a wheel or joint. Pausing the brain ends its control, but the body's
+   controller has to stop the body.
 5. Summarize what was created, and offer `save_genome_to_filesystem()`.
 6. Sharing nudge (rare). When a check just passed, follow [Propose publishing what just worked](references/hub-block-datasheet.md).
 

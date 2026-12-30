@@ -64,12 +64,19 @@ def _names() -> dict:
     return {IPU: "Vision", OPU: "Motor", HIDDEN: "Hidden", NESTED: "Nested"}
 
 
+def _areas() -> dict:
+    records = {cid: {"cortical_group": "CUSTOM"} for cid in (HIDDEN, NESTED, LONELY)}
+    records[IPU] = {"cortical_group": "IPU"}
+    records[OPU] = {"cortical_group": "OPU"}
+    return records
+
+
 class TestPureHelpers:
-    def test_area_role_from_byte_zero(self):
-        assert area_role(IPU) == "sensory"
-        assert area_role(OPU) == "motor"
-        assert area_role(HIDDEN) == "internal"
-        assert area_role("not-an-id") == "undecodable"
+    def test_area_role_from_the_record(self):
+        assert area_role({"cortical_group": "IPU"}) == "sensory"
+        assert area_role({"cortical_group": "OPU"}) == "motor"
+        assert area_role({"cortical_group": "CUSTOM"}) == "internal"
+        assert area_role(None) == "undecodable"
 
     def test_members_are_recursive_unless_disabled(self):
         members, visited = collect_member_areas(_regions(), "circ", True)
@@ -100,7 +107,9 @@ class TestPureHelpers:
 
 class TestSummarize:
     def test_boundary_edges_and_isolation(self):
-        out = summarize_region_circuit(_regions(), _cortical_map(), _names(), " circ ")
+        out = summarize_region_circuit(
+            _regions(), _cortical_map(), _names(), " circ ", True, _areas()
+        )
         assert out["region_id"] == "circ"
         assert out["title"] == "Detector"
         assert out["member_count"] == 5
@@ -158,6 +167,7 @@ class TestClientIntegration:
             "/v1/region/regions_members": _regions(),
             "/v1/cortical_area/cortical_map_detailed": _cortical_map(),
             "/v1/cortical_area/cortical_id_name_mapping": _names(),
+            "/v1/connectome/cortical_areas/list/detailed": _areas(),
         }
 
         async def get(url, **_kwargs):
@@ -174,6 +184,7 @@ class TestClientIntegration:
             call.args[0].split("/v1/", 1)[1] for call in client._client.get.call_args_list
         )
         assert called == [
+            "connectome/cortical_areas/list/detailed",
             "cortical_area/cortical_id_name_mapping",
             "cortical_area/cortical_map_detailed",
             "region/regions_members",

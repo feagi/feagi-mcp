@@ -53,10 +53,10 @@ weight normalization, so it does not fix STDP weights that saturate or collapse.
 
 ### Choosing the values
 
-Size every value from the burst rate and the behavior, never keep the defaults. All of them
-are counted in bursts, so rescale them whenever the burst rate changes.
+Size every value from the neural step rate and the behavior, never keep the defaults. All of them
+are counted in bursts, so rescale them whenever the neural step rate changes.
 
-1. **Set-point.** `target_firing_per_burst = desired rate (Hz) / burst rate (Hz)`. A sparse
+1. **Set-point.** `target_firing_per_burst = desired rate (Hz) / neural step rate (Hz)`. A sparse
    population code is about 0.02 to 0.1; above about 0.3 the area is near its refractory
    ceiling and the homeostat has little room. For population codes, where a few neurons are
    active and the rest silent, use `per_neuron`: `area` mode drives the active neurons down
@@ -69,7 +69,7 @@ are counted in bursts, so rescale them whenever the burst rate changes.
    takes about `(leak_max - leak_min) / (gain * |rate - target|)` updates. Choose the gain so
    that time is close to `rate_ema_tau_bursts`. Much faster, and the leak oscillates; much
    slower, and the area spends the run out of range.
-   When the burst rate changes, convert by time, not per burst: keep `gain * |rate_error| * burst_hz`
+   When the neural step rate changes, convert by time, not per burst: keep `gain * |rate_error| * burst_hz`
    (leak change per second) and keep arm and EMA windows in seconds. Verify in a short run without
    the disturbance that active neurons' leaks settle inside the range instead of hitting
    `leak_min`/`leak_max`.
@@ -82,7 +82,7 @@ are counted in bursts, so rescale them whenever the burst rate changes.
    episode, or the area forgets what it learns. To evaluate learned weights alone, set
    `gain` to 0 (the leaks hold) rather than disabling, which drops the homeostat state.
 
-Record the derivation in the design notebook with the burst-rate derivation.
+Record the derivation in the design notebook with the neural step rate derivation.
 
 ### Arming (`per_neuron`)
 

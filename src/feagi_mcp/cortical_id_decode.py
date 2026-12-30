@@ -1,33 +1,22 @@
-"""Decode canonical 8-byte FEAGI cortical IDs for MCP tooling (no live FEAGI call).
+"""What an IPU/OPU area carries: kind, unit, subunit and coding, read from its FEAGI record.
 
-WIRE LAYOUT (IPU / OPU Cortical IDs, 8 bytes), matching Rust ``CorticalID``:
+A sensor or motor cortical id says none of this (its bytes are random), so nothing here reads
+an id. The fields come from the area record: ``cortical_group``, ``cortical_subtype``,
+``unit_id`` / ``group_id``, ``subunit_id``, ``coding_signage``, ``encoding_type`` /
+``coding_behavior`` and ``encoding_format`` / ``coding_type``.
 
-    byte 0 — ``b'i'`` (sensory) or ``b'o'`` (motor / output sensory path)
-    bytes 1–3 — unit reference (ASCII, e.g. ``mot``); with byte 0 forms the 4-char subtype
-        (e.g. ``omot``) used in API ``cortical_subtype``.
-    bytes 4–5 — ``IOCorticalAreaConfigurationFlag`` bitmask, little-endian u16.
-    bytes 6–7 — ``CorticalUnitIndex`` as little-endian u16 (device / group instance).
+The configuration flag numbers (``config_value`` in the cortical templates) pack:
 
-CONFIGURATION FLAG (u16) bit layout (Rust ``bit_indexes``):
-
-    bits 0–3  — variant discriminant
-    bits 4–7  — ``CorticalSubUnitIndex`` (0–15); this is BV / connectome ``subunit_id``
-    bit  8    — frame-change handling: absolute = 0, incremental = 1 (Boolean has none)
-    bit  9    — percentage neuron positioning: linear = 0, fractional = 1
-    bits 10–12 — pose schema (PoseEstimation only)
-
-Brain Visualizer ``unit_id`` and the Python SDK motor decoder both use the u16 unit
-index in bytes 6–7. ``subunit_id`` is **not** byte 6.
+    bits 0-3   — variant discriminant
+    bit  8     — frame-change handling: absolute = 0, incremental = 1 (Boolean has none)
+    bit  9     — percentage neuron positioning: linear = 0, fractional = 1
+    bits 10-12 — pose schema (PoseEstimation only)
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 from typing import Any
 
-_SUBUNIT_SHIFT = 4
-_SUBUNIT_MASK = 0x0F
 _VARIANT_MASK = 0x0F
 _FRAME_CHANGE_SHIFT = 8
 _POSITIONING_SHIFT = 9
@@ -50,6 +39,84 @@ _VARIANT_KINDS: dict[int, str] = {
 }
 #: Variants whose flag carries the positioning bit (bit 9); the others have no positioning axis.
 _POSITIONING_VARIANTS = frozenset(range(1, 9))
+
+
+# Variant discriminants (bits 0-7), mirroring the Rust enum ordering.
+_VARIANT_CODES: dict[str, int] = {
+    "boolean": 0,
+    "percentage": 1,
+    "percentage_2d": 2,
+    "percentage_3d": 3,
+    "percentage_4d": 4,
+    "signed_percentage": 5,
+    "signed_percentage_2d": 6,
+    "signed_percentage_3d": 7,
+    "signed_percentage_4d": 8,
+    "cartesian_plane": 9,
+    "misc": 10,
+}
+
+# Variants whose flag carries a frame-change-handling bit.
+_FRAMING_VARIANTS = set(_VARIANT_CODES) - {"boolean"}
+# Variants whose flag carries a percentage-positioning bit.
+_POSITIONING_VARIANT_NAMES = {
+    "percentage",
+    "percentage_2d",
+    "percentage_3d",
+    "percentage_4d",
+    "signed_percentage",
+    "signed_percentage_2d",
+    "signed_percentage_3d",
+    "signed_percentage_4d",
+}
+
+_FRAMING_BITS: dict[str, int] = {"absolute": 0, "incremental": 1}
+_POSITIONING_BITS: dict[str, int] = {"linear": 0, "fractional": 1}
+
+
+def configuration_number(
+    variant: str,
+    framing: str,
+    positioning: str,
+) -> tuple[int | None, str | None]:
+    """The number the unit-create request takes for a coding. It has no subunit bits.
+
+    Returns ``(flag, None)`` on success or ``(None, error_message)`` on an unsupported
+    combination. Framing/positioning that a variant does not carry must be left at their
+    neutral values (``absolute`` / ``linear``); passing a non-neutral value for an axis the
+    variant ignores is an explicit error rather than a silent coercion.
+    """
+    variant_key = variant.strip().lower()
+    if variant_key not in _VARIANT_CODES:
+        return None, (f"unsupported variant '{variant}'; supported: {sorted(_VARIANT_CODES)}")
+
+    framing_key = framing.strip().lower()
+    if framing_key not in _FRAMING_BITS:
+        return None, f"framing must be one of {sorted(_FRAMING_BITS)}; got '{framing}'"
+
+    positioning_key = positioning.strip().lower()
+    if positioning_key not in _POSITIONING_BITS:
+        return None, (
+            f"positioning must be one of {sorted(_POSITIONING_BITS)}; got '{positioning}'"
+        )
+
+    if variant_key not in _FRAMING_VARIANTS and framing_key != "absolute":
+        return None, (
+            f"variant '{variant_key}' has no frame-change axis; framing must be 'absolute'"
+        )
+    if variant_key not in _POSITIONING_VARIANT_NAMES and positioning_key != "linear":
+        return None, (
+            f"variant '{variant_key}' has no positioning axis; positioning must be 'linear'"
+        )
+
+    variant_code = _VARIANT_CODES[variant_key]
+    frame_bits = _FRAMING_BITS[framing_key] if variant_key in _FRAMING_VARIANTS else 0
+    pos_bits = (
+        _POSITIONING_BITS[positioning_key] if variant_key in _POSITIONING_VARIANT_NAMES else 0
+    )
+
+    flag = variant_code | (frame_bits << _FRAME_CHANGE_SHIFT) | (pos_bits << _POSITIONING_SHIFT)
+    return flag, None
 
 
 def io_flag_datasheet_fields(flag: int) -> dict[str, Any] | None:
@@ -81,104 +148,73 @@ def io_flag_datasheet_fields(flag: int) -> dict[str, Any] | None:
     return {"kind": kind, "frame": frame}
 
 
-def _raw_from_cortical_id_string(cortical_id: str) -> tuple[bytes | None, str | None]:
-    """Resolve wire bytes from base64 (preferred) or legacy 8-byte latin-1 key."""
-    cid = cortical_id.strip()
-    if not cid:
-        return None, "empty cortical_id"
-
-    try:
-        raw = base64.b64decode(cid, validate=True)
-    except (binascii.Error, ValueError):
-        raw = None
-    if raw is not None and len(raw) == 8:
-        return raw, None
-
-    if len(cid) == 8:
-        try:
-            latin = cid.encode("latin-1")
-        except UnicodeEncodeError:
-            latin = b""
-        if len(latin) == 8:
-            return latin, None
-
-    return (
-        None,
-        "could not decode 8-byte cortical id (expect base64 of 8 bytes or 8 latin-1 chars)",
-    )
+_IO_KIND_BY_GROUP = {"IPU": "sensory", "OPU": "motor_output"}
+#: ``coding_signage`` values that name their kind. The two percentage ones do not say how many
+#: values a channel has; the cortical template does (see :func:`percentage_kind`).
+_KIND_BY_SIGNAGE = {
+    "Boolean": "Boolean",
+    "Cartesian Plane": "CartesianPlane",
+    "Misc": "Misc",
+    "Pose Estimation": "PoseEstimation",
+}
+_PERCENTAGE_SIGNED = {"Percentage Signed": True, "Percentage Unsigned": False}
 
 
-def decode_cortical_id_interpretation(cortical_id: str) -> dict[str, Any]:
-    """Structured interpretation of a cortical ID string.
+def _first(area: dict[str, Any], keys: tuple[str, ...], allowed: tuple[str, ...]) -> str | None:
+    return next((area[k] for k in keys if area.get(k) in allowed), None)
 
-    Returns a JSON-serializable dict suitable for MCP tool output.
-    Always includes ``cortical_id_input``. On failure, ``ok`` is False and ``error`` is set.
+
+def _index(area: dict[str, Any], *keys: str) -> int | None:
+    return next((area[k] for k in keys if type(area.get(k)) is int), None)
+
+
+def io_area_fields(area: Any) -> dict[str, Any]:
+    """IO fields of one FEAGI area record. ``ok`` is False when the record has no group.
+
+    ``kind`` is None for a percentage area: fill it with :func:`percentage_kind`.
     """
-    raw, err = _raw_from_cortical_id_string(cortical_id)
-    base: dict[str, Any] = {
-        "cortical_id_input": cortical_id.strip(),
-        "ok": False,
-        "error": None,
+    group = area.get("cortical_group") if isinstance(area, dict) else None
+    if not isinstance(group, str) or not group.strip():
+        return {"ok": False, "error": "no area record with a cortical_group"}
+    io_kind = _IO_KIND_BY_GROUP.get(group.strip().upper(), "non_io")
+    if io_kind == "non_io":
+        return {"ok": True, "io_kind": io_kind}
+    signage = str(area.get("coding_signage"))
+    kind = _KIND_BY_SIGNAGE.get(signage)
+    unit_index = _index(area, "unit_id", "group_id")
+    subunit = _index(area, "subunit_id")
+    return {
+        "ok": True,
+        "io_kind": io_kind,
+        "subtype_4char": area.get("cortical_subtype"),
+        "cortical_unit_index": unit_index,
+        "cortical_subunit_index": subunit,
+        "kind": kind,
+        "signed": _PERCENTAGE_SIGNED.get(signage, False if kind else None),
+        "frame_change_handling": _first(
+            area, ("encoding_type", "coding_behavior"), ("Absolute", "Incremental")
+        ),
+        "positioning": _first(area, ("encoding_format", "coding_type"), ("Linear", "Fractional")),
+        "mapping_hints": {
+            "bv_unit_id": unit_index,
+            "bv_subunit_id": subunit,
+            "ros_connector_device_group_id": unit_index,
+            "python_motor_group_from_xyzp_key": unit_index,
+        },
     }
-    if err is not None or raw is None:
-        base["error"] = err or "decode failed"
-        return base
 
-    b0 = raw[0]
-    if b0 == ord(b"i"):
-        io_kind = "sensory"
-    elif b0 == ord(b"o"):
-        io_kind = "motor_output"
-    else:
-        io_kind = "non_io"
 
-    try:
-        subtype_4 = raw[0:4].decode("ascii")
-    except UnicodeDecodeError:
-        subtype_4 = raw[0:4].hex()
-
-    flags = int.from_bytes(raw[4:6], "little")
-    subunit = (flags >> _SUBUNIT_SHIFT) & _SUBUNIT_MASK
-    unit_index = int.from_bytes(raw[6:8], "little")
-    variant = flags & _VARIANT_MASK
-    # Rust's Boolean variant has no frame handling: bit 8 is ignored, so there
-    # is no frame to report.
-    frame_change: str | None = None
-    if variant != 0:
-        frame_change = "Incremental" if ((flags >> _FRAME_CHANGE_SHIFT) & 0x01) == 1 else "Absolute"
-    kind = _VARIANT_KINDS.get(variant)
-    positioning: str | None = None
-    if variant in _POSITIONING_VARIANTS:
-        positioning = "Fractional" if ((flags >> _POSITIONING_SHIFT) & 0x01) == 1 else "Linear"
-
-    base.update(
-        {
-            "ok": True,
-            "byte_length": 8,
-            "bytes_hex": " ".join(f"{x:02x}" for x in raw),
-            "io_kind": io_kind,
-            "subtype_4char": subtype_4,
-            "config_bytes_4_5": [int(raw[4]), int(raw[5])],
-            "cortical_subunit_index": subunit,
-            "cortical_unit_index": unit_index,
-            "frame_change_handling": frame_change,
-            "variant_index": variant,
-            "kind": kind,
-            "signed": kind.startswith("SignedPercentage") if kind else None,
-            "positioning": positioning,
-            "mapping_hints": {
-                "bv_unit_id": unit_index,
-                "bv_subunit_id": subunit,
-                "ros_connector_device_group_id": unit_index,
-                "python_motor_group_from_xyzp_key": unit_index,
-            },
-            "notes": (
-                "cortical_subunit_index is flag bits 4-7 of bytes 4-5 (connectome "
-                "subunit_id / title suffix). cortical_unit_index is little-endian u16 "
-                "in bytes 6-7 (BV unit_id / device group). Bits 0-3 are the variant "
-                "(kind), bit 8 is Absolute vs Incremental frame handling, bit 9 is Linear vs "
-                "Fractional positioning (null for variants without a positioning axis)."
-            ),
-        }
-    )
-    return base
+def percentage_kind(
+    template: dict[str, Any], subtype: Any, subunit: Any, signed: bool
+) -> str | None:
+    """``Percentage*`` / ``SignedPercentage*`` of one unit area, from ``cortical_template``."""
+    unit = template.get(str(subtype))
+    subunits = unit.get("subunits") if isinstance(unit, dict) else None
+    area = subunits.get(str(subunit)) if isinstance(subunits, dict) else None
+    types = area.get("supported_data_types") if isinstance(area, dict) else None
+    prefix = "SignedPercentage" if signed else "Percentage"
+    for row in types if isinstance(types, list) else []:
+        variant = row.get("variant") if isinstance(row, dict) else None
+        if isinstance(variant, str) and variant.startswith(prefix):
+            return variant
+    return None

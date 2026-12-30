@@ -116,7 +116,7 @@ Returns `likely_cause` (`npu_lock_during_structural_rebuild`,
 **Returns**: `count`, `mismatch_count`, `by_subtype`, compact `areas` rows
 
 Use this instead of `list_ipu_areas_with_metadata` / `list_opu_areas_with_metadata` when you need:
-- 4-char subtype (`ipro`, `imis`, `isvi`, `opse`, …) decoded locally from the cortical ID
+- 4-char subtype (`ipro`, `imis`, `isvi`, `opse`, …) from the area record
 - `cortical_dimensions`, `cortical_dimensions_per_device`, `dev_count`
 - `dimension_dev_count_mismatch` when width is not `per_device_x * dev_count`
 
@@ -459,15 +459,15 @@ mcp.update_cortical_mapping(
 
 **Use case**: After `composer_get_simulator_pack_resolved`, place files beside `scene.xml` via `composer_download_simulator_pack_bundle`, add MJCF `<include file="…"/>`, restart the MuJoCo controller (MjModel reload).
 
-## Cortical ID interpretation (client-side)
+## Area I/O fields
 
 ### `interpret_cortical_id`
 
-Pure decode of an 8-byte cortical wire ID (standard Base64 or legacy 8-character latin-1 key). ``cortical_subunit_index`` is flag bits 4-7 of bytes 4-5 (connectome ``subunit_id``, 0-15). ``cortical_unit_index`` is little-endian u16 in bytes 6-7 (BV ``unit_id``). ``frame_change_handling`` comes from flag bit 8. This matches Rust ``CorticalID``; byte 6 is **not** the subunit.
+Reads the area record and returns ``io_kind`` and, for IPU/OPU areas, subtype, ``cortical_unit_index``, ``cortical_subunit_index``, ``kind``, ``signed``, ``frame_change_handling`` and ``positioning``. A sensor or motor id says nothing by itself.
 
 ### ``explain_cortical_area_naming``
 
-Compact title provenance for a live area: connectome name/subunit/encoding, local ID decode, matching motor bundle (if any), and a one-sentence ``naming_cause``. Does **not** return per-channel registrations.
+Compact title provenance for a live area: connectome name/subunit/encoding, the area record, matching motor bundle (if any), and a one-sentence ``naming_cause``. Does **not** return per-channel registrations.
 
 ### ``get_motor_group_summary``
 
@@ -475,7 +475,7 @@ One row per motor bundle (friendly name, unit id, channel count, sample actuator
 
 ### ``inspect_cortical_area``
 
-The connectome inspector response includes ``cortical_id_interpretation`` (same structure) for the requested ``cortical_id`` so agents do not need a separate decode step.
+The area record itself carries ``cortical_subtype``, ``unit_id`` and ``subunit_id``.
 
 ## Impact on Current Debugging Workflow
 

@@ -5,7 +5,9 @@ frames for silent bursts), so frames of different areas line up by burst number.
 read of an area subscribes it to the Fire Ledger (window = the ``bursts`` asked for), so a
 recording is: subscribe, wait, read, release. Reads are capped at ``READ_WINDOW`` bursts (the
 service resolves coordinates under the NPU lock) and repeated before the window or the
-server's idle TTL runs out, then merged by burst number.
+server's idle TTL runs out, then merged by burst number. Each repeat starts after the last
+burst read (an older server ignores that and sends the latest window). A burst that was not
+read for some area is a gap.
 
 :class:`LedgerCollector` is shared by ``record_spikes`` and the landing check of
 ``hold_stimulus``. It only needs a client with ``get_fire_history``, ``acquire_fire_history``,
@@ -37,7 +39,7 @@ MAX_BURSTS = 20_000
 FOREGROUND_BUDGET_S = 50.0
 READ_WINDOW = 500
 WINDOW_SLACK = 100
-RE_READ_FRACTION = 0.8
+RE_READ_FRACTION = 0.5
 MAX_GAPS_LISTED = 50
 MAX_RUNS_LISTED = 20
 TOP_VOXELS = 8
@@ -60,7 +62,9 @@ DEFAULT_FIRE_KIND_NAMES = {
 class LedgerClient(Protocol):
     """The client surface the collector uses."""
 
-    async def get_fire_history(self, area_ids: list[str], bursts: int) -> dict[str, Any]: ...
+    async def get_fire_history(
+        self, area_ids: list[str], bursts: int, since: int | None = None
+    ) -> dict[str, Any]: ...
     def acquire_fire_history(self, area_ids: list[str]) -> None: ...
     async def release_fire_history(self, area_ids: list[str]) -> None: ...
     async def get_burst_counter(self) -> dict[str, Any]: ...
@@ -153,8 +157,9 @@ class LedgerCollector:
         return True
 
     async def read_once(self) -> bool:
-        """Read the latest window and merge it. False (error kept) when the read failed."""
-        payload = await self.client.get_fire_history(self.area_ids, self.window)
+        """Read on from the last read and merge. False (error kept) when the read failed."""
+        since = None if self.last_read_burst is None else self.last_read_burst + 1
+        payload = await self.client.get_fire_history(self.area_ids, self.window, since=since)
         return self._ingest(payload)
 
     def begin_pump(self) -> None:
@@ -436,7 +441,7 @@ def summarize_frames(
             areas[area_id]["modal_pattern"] = public_modal
             detail_area.update(modal_detail)
         detail_areas[area_id] = detail_area
-    gaps = [b for b in window if b not in seen_any]
+    gaps = [b for b in window if any(b not in collector.frames[a] for a in collector.area_ids)]
     return {
         "areas": areas,
         "bursts_observed": len(seen_any),
@@ -756,7 +761,9 @@ async def record_spikes_window(
     finally:
         await collector.finish()
     last_seen = max((b for frames in collector.frames.values() for b in frames), default=c0)
-    first, last = c0 + 1, min(target, last_seen)
+    # A full run ends at its target, so bursts that could not be read show as gaps.
+    first = c0 + 1
+    last = min(target, last_seen) if timed_out or cancelled else target
     summary = summarize_frames(collector, first, last, max_runs, modal)
     result: dict[str, Any] = {
         "success": not timed_out and not cancelled and summary["gap_count"] == 0,

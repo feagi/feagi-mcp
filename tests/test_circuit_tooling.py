@@ -329,6 +329,8 @@ class MapHttp:
             return Resp(REGIONS)
         if url.endswith("/cortical_area/geometry"):
             return Resp(GEOMETRY)
+        if url.endswith("/cortical_areas/list/detailed"):
+            return Resp({cid: {"cortical_group": "CUSTOM"} for cid in ("ID_A", "ID_B", "ID_C")})
         if url.endswith("/synapses"):
             return Resp([{"target_neuron_id": 5}])
         if url.endswith("/synapses/incoming"):

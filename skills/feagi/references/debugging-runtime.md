@@ -13,7 +13,7 @@ Part 2 of 2. Verifying connections, watching activity, finding silence: [debuggi
 ## Live state drift
 
 Live state reverts without any error: an agent re-registration re-applies the controller's
-IPU/OPU dimensions, a genome reload resets the burst rate, a controller restart registers
+IPU/OPU dimensions, a genome reload resets the neural step rate, a controller restart registers
 a new agent id. `check_live_state_drift()` compares the live brain with the genome
 blueprint and the controller descriptor and lists every mismatch with both values and the
 restoring call (`update_cortical_area(cortical_id=..., updates=...)` or
@@ -62,7 +62,7 @@ IPU width vs the columns present in the last sensor snapshot.
 - Tools dropped mid-call: confirm FEAGI is down before blaming it. FEAGI logs events, not
   bursts, so a quiet log while bursts run is normal, not a hang. Call `get_burst_counter()`
   twice a few seconds apart: a rising counter means FEAGI is running. A controller that still
-  receives motor frames at the burst rate says the same. When FEAGI is running, the failure is
+  receives motor frames at the neural step rate says the same. When FEAGI is running, the failure is
   in the process between the assistant and FEAGI (the MCP host or server): read that host's log
   for the last call it started.
 - Logs: `get_log_tail(message_contains=..., level=..., limit=...)`. Always filter.

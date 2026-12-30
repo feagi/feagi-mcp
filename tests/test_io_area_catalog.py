@@ -42,6 +42,8 @@ def _opse_expanded() -> dict:
         "cortical_group": "OPU",
         "cortical_type": "motor",
         "cortical_subtype": "opse",
+        "unit_id": 0,
+        "subunit_id": 0,
         "cortical_dimensions": [416, 1, 20],
         "cortical_dimensions_per_device": [1, 1, 20],
         "dev_count": 416,
@@ -66,7 +68,7 @@ def test_dimension_mismatch_flags_collapsed_encoder_ipu() -> None:
     assert dimension_dev_count_mismatch([1, 1, 10], None, 1) is False
 
 
-def test_project_io_row_decodes_imis_and_flags_mismatch() -> None:
+def test_project_io_row_reads_imis_and_flags_mismatch() -> None:
     row = project_io_area_compact_row(_imis_collapsed())
     assert row["subtype"] == "imis"
     assert row["io_kind"] == "ipu"
@@ -76,7 +78,7 @@ def test_project_io_row_decodes_imis_and_flags_mismatch() -> None:
     assert "neuron_leak_coefficient" not in row
 
 
-def test_project_io_row_decodes_opse_without_mismatch() -> None:
+def test_project_io_row_reads_opse_without_mismatch() -> None:
     row = project_io_area_compact_row(_opse_expanded())
     assert row["subtype"] == "opse"
     assert row["io_kind"] == "opu"
@@ -84,7 +86,7 @@ def test_project_io_row_decodes_opse_without_mismatch() -> None:
     assert row["dimension_dev_count_mismatch"] is False
 
 
-def test_project_io_row_decodes_opse_speed_subunit() -> None:
+def test_project_io_row_reads_opse_speed_subunit() -> None:
     row = project_io_area_compact_row(
         {
             "cortical_id": _OPSE_SPEED_ID,
@@ -92,6 +94,8 @@ def test_project_io_row_decodes_opse_speed_subunit() -> None:
             "cortical_group": "OPU",
             "cortical_type": "motor",
             "cortical_subtype": "opse",
+            "unit_id": 0,
+            "subunit_id": 2,
             "cortical_dimensions": [6, 1, 20],
             "cortical_dimensions_per_device": [1, 1, 20],
             "dev_count": 6,
@@ -108,6 +112,7 @@ def test_summary_groups_by_subtype_and_can_omit_areas() -> None:
         "cortical_id": _IPRO_ID,
         "cortical_name": "cervical_spine_angvel",
         "cortical_group": "IPU",
+        "cortical_subtype": "ipro",
         "cortical_dimensions": [1, 1, 10],
         "cortical_dimensions_per_device": [1, 1, 10],
         "dev_count": 232,
@@ -116,6 +121,7 @@ def test_summary_groups_by_subtype_and_can_omit_areas() -> None:
         "cortical_id": _ISVI_ID,
         "cortical_name": "vision_C",
         "cortical_group": "IPU",
+        "cortical_subtype": "isvi",
         "cortical_dimensions": [32, 32, 1],
         "dev_count": 1,
     }

@@ -7,7 +7,8 @@ are stored separately in ``<label>.snapshot.json``.
 Persisting on disk lets debug sessions span MCP restarts without losing rollback
 points. Snapshots only capture the genome blueprint - they do not include live
 membrane potentials, synaptic weights, or any runtime neural state. Restoring a
-snapshot uploads the decoded genome via ``POST /v1/genome/upload``.
+snapshot sends the file back to FEAGI (``/v1/genome/upload/file``), or uploads a JSON
+genome via ``POST /v1/genome/upload``.
 """
 
 from __future__ import annotations
@@ -21,7 +22,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from feagi_mcp.genome_artifact import decode_genome_artifact, encode_genome_artifact
+from feagi_mcp.genome_artifact import (
+    decode_genome_artifact,
+    encode_genome_artifact,
+    is_binary_genome,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +146,7 @@ class SnapshotManager:
     def save(
         self,
         label: str,
-        genome: dict[str, Any],
+        genome: dict[str, Any] | bytes,
         description: str | None = None,
         overwrite: bool = False,
     ) -> SnapshotInfo:
@@ -149,7 +154,7 @@ class SnapshotManager:
 
         Args:
             label: Human-readable identifier (filename-safe).
-            genome: JSON-serializable genome blueprint payload.
+            genome: Genome file bytes as FEAGI sent them, or a JSON genome dictionary.
             description: Optional free-form annotation stored in the metadata sidecar.
             overwrite: When False, raises ``FileExistsError`` if the label already
                 exists. Set True to replace an existing snapshot.
@@ -157,8 +162,8 @@ class SnapshotManager:
         Returns:
             ``SnapshotInfo`` describing the persisted file.
         """
-        if not isinstance(genome, dict):
-            raise ValueError("genome must be a dict")
+        if not isinstance(genome, (dict, bytes)):
+            raise ValueError("genome must be a dict or bytes")
         path = self._path_for(label)
         metadata_path = self._metadata_path_for(label)
         if path.exists() and not overwrite:
@@ -170,7 +175,9 @@ class SnapshotManager:
         }
         artifact_temp_path = path.with_suffix(path.suffix + ".tmp")
         metadata_temp_path = metadata_path.with_suffix(metadata_path.suffix + ".tmp")
-        artifact_temp_path.write_bytes(encode_genome_artifact(genome))
+        artifact_temp_path.write_bytes(
+            genome if isinstance(genome, bytes) else encode_genome_artifact(genome)
+        )
         with metadata_temp_path.open("w", encoding="utf-8") as fp:
             json.dump(metadata, fp, ensure_ascii=False)
         os.replace(metadata_temp_path, metadata_path)
@@ -184,15 +191,16 @@ class SnapshotManager:
             description=metadata["description"],
         )
 
-    def load(self, label: str) -> tuple[SnapshotInfo, dict[str, Any]]:
-        """Load and parse a stored snapshot."""
+    def load(self, label: str) -> tuple[SnapshotInfo, dict[str, Any] | bytes]:
+        """Load a stored snapshot: bytes for FEAGI's own format, else the decoded JSON."""
         path = self._path_for(label)
         metadata_path = self._metadata_path_for(label)
         if not path.exists():
             raise FileNotFoundError(f"Snapshot '{label}' not found at {path}")
         if not metadata_path.exists():
             raise FileNotFoundError(f"Snapshot metadata '{label}' not found at {metadata_path}")
-        genome = decode_genome_artifact(path.read_bytes())
+        artifact = path.read_bytes()
+        genome = artifact if is_binary_genome(artifact) else decode_genome_artifact(artifact)
         with metadata_path.open("r", encoding="utf-8") as fp:
             metadata = json.load(fp)
         if not isinstance(metadata, dict):

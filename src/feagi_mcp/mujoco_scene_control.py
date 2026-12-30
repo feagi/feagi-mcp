@@ -82,6 +82,7 @@ CONVEYOR_DIRECTIONS = ("+x", "-x", "+y", "-y")
 FEEDER_INTERVAL_RANGE_S = (0.5, 60.0)
 FEEDER_POOL_RANGE = (1, 50)
 FEEDER_SHAPES = ("sphere", "box", "capsule")
+PALLET_STANDARDS = ("EU", "US")
 
 Poster = Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]]]
 
@@ -497,13 +498,14 @@ def scene_object_payload(
     speed_mm_s: float | None = None,
     interval_s: float | None = None,
     pool_size: int | None = None,
+    pallet_standard: str | None = None,
 ) -> dict[str, Any]:
     """Build one scene-item document in the control-server shape.
 
-    ``kind="object"`` (default) is a plain primitive, or a conveyor when
-    ``shape="conveyor"``. ``kind="feeder"`` is a release point with a pooled object
-    template. Fields a kind does not use are refused. Omitted optional fields are left
-    out so the controller applies its own defaults.
+    ``kind="object"`` (default) is a plain primitive, a conveyor when
+    ``shape="conveyor"``, or a pallet when ``shape="pallet"``. ``kind="feeder"`` is a release point
+    with a pooled object template. Fields a kind does not use are refused.
+    Omitted optional fields are left out so the controller applies its own defaults.
     """
     if not object_id.strip():
         raise ValueError("id must be a non-empty string.")
@@ -518,6 +520,8 @@ def scene_object_payload(
         "speed_mm_s": speed_mm_s,
     }
     feeder = {"interval_s": interval_s, "pool_size": pool_size}
+    if pallet_standard is not None and (kind != "object" or shape != "pallet"):
+        raise ValueError("pallet_standard applies only to shape pallet.")
     if kind == "feeder":
         return _feeder_payload(
             object_id.strip(),
@@ -548,24 +552,40 @@ def scene_object_payload(
             direction,
             speed_mm_s,
         )
-    _reject_fields("a plain object", **belt, **feeder)
-    if shape not in _PLAIN_SHAPES:
-        raise ValueError("shape must be sphere, box, capsule, bin, or conveyor.")
-    if size_mm is None or position_mm is None:
-        raise ValueError("size_mm and position_mm are required.")
-    payload: dict[str, Any] = {
-        "id": object_id.strip(),
-        "shape": shape,
-        "size_mm": normalize_size_mm(shape, size_mm),
-        "position_mm": position_mm,
-        "rgba": list(rgba) if rgba is not None else list(_DEFAULT_RGBA),
-        "dynamic": dynamic,
-    }
-    if dynamic:
-        if mass_g is None:
+    payload: dict[str, Any]
+    if shape == "pallet":
+        # Size, default wood colour and standard weight come from the controller.
+        _reject_fields("a pallet", size_mm=size_mm, **belt, **feeder)
+        if pallet_standard not in PALLET_STANDARDS:
+            raise ValueError("a pallet needs pallet_standard set to EU or US.")
+        if position_mm is None:
+            raise ValueError("position_mm is required.")
+        payload = {
+            "id": object_id.strip(),
+            "shape": shape,
+            "pallet_standard": pallet_standard,
+            "position_mm": position_mm,
+            "dynamic": dynamic,
+        }
+        if rgba is not None:
+            payload["rgba"] = list(rgba)
+    else:
+        _reject_fields("a plain object", **belt, **feeder)
+        if shape not in _PLAIN_SHAPES:
+            raise ValueError("shape must be sphere, box, capsule, bin, conveyor, or pallet.")
+        if size_mm is None or position_mm is None:
+            raise ValueError("size_mm and position_mm are required.")
+        payload = {
+            "id": object_id.strip(),
+            "shape": shape,
+            "size_mm": normalize_size_mm(shape, size_mm),
+            "position_mm": position_mm,
+            "rgba": list(rgba) if rgba is not None else list(_DEFAULT_RGBA),
+            "dynamic": dynamic,
+        }
+        if dynamic and mass_g is None:
             raise ValueError("mass_g is required when dynamic is true.")
-        payload["mass_g"] = mass_g
-    elif mass_g is not None:
+    if mass_g is not None:
         payload["mass_g"] = mass_g
     parsed_friction = _friction_or_none(friction)
     if parsed_friction is not None:

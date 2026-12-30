@@ -42,7 +42,7 @@ population, reward wireheading, full memory pool). A row without a veto is not d
 | Fact | Value | Read or assumed | Read with |
 |---|---|---|---|
 
-One row per fact the design depends on (burst rate and its derivation, neuron and synapse caps,
+One row per fact the design depends on (neural step rate and its derivation, neuron and synapse caps,
 joint list, registered I/O areas, existing regions, Hub result). Write `read` only when a call in
 this task returned it; otherwise `assumed`, and say how the first stage confirms it.
 

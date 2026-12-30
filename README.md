@@ -1,5 +1,7 @@
 # FEAGI MCP Server
 
+**New to FEAGI?** This repository connects AI assistants to a running FEAGI, which you can get from the [FEAGI Python SDK](https://github.com/feagi/feagi).
+
 Model Context Protocol (MCP) server for FEAGI neural monitoring and control. Enables LLMs to observe brain activity, design neural circuits, and debug neurorobotic systems in real-time.
 
 ## Features
@@ -176,12 +178,12 @@ Set `FEAGI_COMPOSER_BASE_URL` to the Composer HTTPS root (e.g. staging). Read-on
 ### Control
 - `stimulate_area` - Trigger neurons for testing
 - `upload_genome` - Load a new brain architecture
-- `download_genome` - Retrieve current genome
+- `download_genome` - Save the current genome to a `.genome` file
 
 ### Inspection
 - `list_cortical_areas` - List areas; filter by name, id, or type to avoid a full-genome dump
 - `list_memory_neurons` - List paginated runtime memory-neuron IDs and ST/LT counts
-- `inspect_memory_neuron` - Inspect one memory neuron's lifecycle and weighted synaptic edges
+- `inspect_memory_neuron` - Inspect one memory: its history and learned connections
 - `diagnose_mapping_plasticity` - Inspect plastic rules and realized source-to-destination weights
 - `get_genome_info` - Get metadata about current genome
 - `validate_genome` - Check genome structure for issues

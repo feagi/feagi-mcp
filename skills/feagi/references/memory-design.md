@@ -109,6 +109,6 @@ depth 3. A depth-2 hierarchy level over an A1-then-A2 sequence gives 3 neurons (
 
 Loop budget (derived rule): sum the memory path (+2 per memory level, plus each hop's delay)
 and add it to the rest of the sensor-to-motor loop. The total must fit the body's response time
-at the chosen burst rate ([embodiment-burst-measuring.md](embodiment-burst-measuring.md)). Example:
+at the chosen neural step rate ([embodiment-burst-measuring.md](embodiment-burst-measuring.md)). Example:
 two hierarchy levels (+4) and a delay-1 output hop (+1) cost 5 bursts. Delay is the knob for
 timing, but changing it resets learning (see the structures file).

@@ -1,7 +1,7 @@
-"""Percentage coding through ``feagi_rust_py_libs`` (the single source of the bin rule).
+"""Percentage coding through ``feagi_python_ffi`` (the single source of the bin rule).
 
 The z-bin <-> value rule lives in FEAGI's own coder (``feagi_sensorimotor``), exposed to Python
-by ``feagi_rust_py_libs.connector_core``. This module only forwards to it: every function takes
+by ``feagi_python_ffi.connector_core``. This module only forwards to it: every function takes
 the unit exactly as the agent registration JSON carries it, and every failure is the binding's
 ``ValueError``. Nothing here restates the coding arithmetic.
 
@@ -24,8 +24,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-#: Lowest ``feagi_rust_py_libs`` release that carries the percentage coding bindings.
-MIN_BINDINGS_VERSION = "0.0.122"
+#: Lowest ``feagi_python_ffi`` release that carries the percentage coding bindings.
+MIN_BINDINGS_VERSION = "0.1.0"
 
 #: ``connector_core`` functions this package forwards to.
 REQUIRED_BINDINGS = (
@@ -42,9 +42,9 @@ def _load_connector_core() -> Any:
 
     Raises ``ImportError`` naming the needed release; there is no fallback implementation.
     """
-    need = f"feagi_rust_py_libs >= {MIN_BINDINGS_VERSION} is required for percentage coding"
+    need = f"feagi_python_ffi >= {MIN_BINDINGS_VERSION} is required for percentage coding"
     try:
-        from feagi_rust_py_libs import connector_core  # type: ignore[import-untyped]
+        from feagi_python_ffi import connector_core  # type: ignore[import-untyped]
     except ImportError as e:
         raise ImportError(f"{need}: the package could not be imported ({e})") from e
     missing = [name for name in REQUIRED_BINDINGS if not hasattr(connector_core, name)]

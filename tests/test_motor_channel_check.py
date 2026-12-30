@@ -82,7 +82,12 @@ def _make(
         n = round(duration_s / 0.001 + 0.5)
         fake.active = voxels[0][0]
         fake.hold_end = fake.counter + n
-        return {"success": True, "bursts": n, "end_burst": fake.hold_end, "hold_id": 1}
+        return {"success": True, "triggers": n, "hold_id": 1}
+
+    async def state(hold_id):
+        await counter()
+        done = fake.counter > fake.hold_end
+        return {"hold_id": hold_id, "state": "finished" if done else "active"}
 
     async def counter():
         fake.counter += 1
@@ -90,6 +95,7 @@ def _make(
 
     client.hold_stimulus = AsyncMock(side_effect=hold)
     client.get_burst_counter = AsyncMock(side_effect=counter)
+    client.get_stimulus_hold = AsyncMock(side_effect=state)
     return fake
 
 
@@ -233,3 +239,66 @@ class TestMotorChannelCheck:
         out = compact_reply(rows, 10)
         assert len(out["dead_channels"]) == 10
         assert out["dead_channels_truncated"] == 90
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("during", ["hold", "read_before"])
+    async def test_cancel_all_stops_the_check(self, client, monkeypatch, during) -> None:
+        names = ["a", "b", "c"]
+        fake = _make(client, {0: "a", 1: "b", 2: "c"}, names, monkeypatch)
+        reads, count = fake.measure, [0]
+        held = client.hold_stimulus.side_effect
+
+        async def measure(*a, **k):
+            count[0] += 1
+            # The second read is the one before the first channel's hold.
+            if during == "read_before" and count[0] == 2:
+                await client.cancel_stimulus()
+            return await reads(*a, **k)
+
+        async def hold(*a, **k):
+            out = await held(*a, **k)
+            if during == "hold":
+                await client.cancel_stimulus()
+            return out
+
+        fake.measure = measure
+        client.hold_stimulus.side_effect = hold
+        result = await _probe(client, columns="all")
+        expected = 1 if during == "hold" else 0
+        assert client.hold_stimulus.await_count == expected
+        assert result["cancelled"] is True
+        assert result["channels_probed"] == expected
+        assert f"after {expected} of 3 channels" in result["notes"][-1]
+
+    @pytest.mark.asyncio
+    async def test_missed_steps_do_not_fail_a_channel(self, client, monkeypatch) -> None:
+        _make(client, {0: "a"}, ["a"], monkeypatch)
+        state = client.get_stimulus_hold.side_effect
+
+        async def late(hold_id):
+            out = await state(hold_id)
+            if out["state"] == "finished":
+                out = {**out, "state": "ended_early", "ended": "deadline"}
+            return out
+
+        client.get_stimulus_hold.side_effect = late
+        result = await _probe(client, columns="all")
+        assert (result["ok_count"], result["failed_count"]) == (1, 0)
+        assert any("ran out of time" in n for n in result["notes"])
+
+    @pytest.mark.asyncio
+    async def test_a_failed_check_cancels_its_hold(self, client, monkeypatch) -> None:
+        names = ["a", "b"]
+        fake = _make(client, {0: "a", 1: "b"}, names, monkeypatch)
+        client.cancel_stimulus = AsyncMock(return_value={"success": True})
+        reads = fake.measure
+
+        async def fails_while_held(*a, **k):
+            if fake.counter <= fake.hold_end:
+                return {"ok": False, "error": "controller gone"}
+            return await reads(*a, **k)
+
+        fake.measure = fails_while_held
+        result = await _probe(client, columns=[0])
+        assert result["failed_count"] == 1
+        client.cancel_stimulus.assert_awaited_once_with(1)

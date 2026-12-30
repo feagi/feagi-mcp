@@ -8,7 +8,7 @@ these three pieces to the memory area:
 |---|---|---|
 | `memory.capture` | area modulator on a memory area, magnitude 1..100 | While its driver's combined signal is > 0, the area is recording |
 | `sequential_memory` | mapping from a memory area to itself, one per area | Holds the area's episode links; gate and gain modulators on it control episode replay |
-| `capture_max_bursts` | memory-area property, in bursts | Longest piece of one episode; unset = 5 s at the FEAGI refresh rate. A set value is a burst count: rescale it when the refresh rate changes |
+| `capture_max_bursts` | memory-area property, in bursts | Longest piece of one episode; unset = 5 s at the neural step rate. A set value is a burst count: rescale it when the neural step rate changes |
 
 ## What recording does
 

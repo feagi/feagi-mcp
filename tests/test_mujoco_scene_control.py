@@ -728,3 +728,79 @@ async def test_apply_scene_objects_refuses_a_bad_id() -> None:
         "apply_scene_objects", {"objects": [{**_belt(), "id": "beltA"}]}
     )
     assert result["ok"] is False and "belt_a" in result["error"]
+
+
+def _pallet(**over: Any) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "object_id": "pallet",
+        "shape": "pallet",
+        "pallet_standard": "US",
+        "position_mm": [500, 0, 60.45],
+    }
+    args.update(over)
+    return scene_object_payload(**args)
+
+
+def test_pallet_payload() -> None:
+    assert _pallet() == {
+        "id": "pallet",
+        "shape": "pallet",
+        "pallet_standard": "US",
+        "position_mm": [500, 0, 60.45],
+        "dynamic": False,
+    }
+    heavy = _pallet(dynamic=True, mass_g=30000, rgba=[1, 0, 0, 1], friction=[1, 0.1, 0.01])
+    assert (heavy["mass_g"], heavy["rgba"], heavy["friction"]) == (
+        30000,
+        [1, 0, 0, 1],
+        [1.0, 0.1, 0.01],
+    )
+    assert "mass_g" not in _pallet(dynamic=True)
+
+
+@pytest.mark.parametrize(
+    ("build", "message"),
+    [
+        (lambda: _pallet(pallet_standard=None), "needs pallet_standard"),
+        (lambda: _pallet(pallet_standard="UK"), "needs pallet_standard"),
+        (lambda: _pallet(size_mm=[1, 1, 1]), "size_mm do not apply to a pallet"),
+        (lambda: _pallet(speed_mm_s=5), "speed_mm_s do not apply to a pallet"),
+        (lambda: _pallet(position_mm=None), "position_mm"),
+        (lambda: _pallet(shape="box", size_mm=[1, 1, 1]), "only to shape pallet"),
+        (lambda: _belt(pallet_standard="EU"), "only to shape pallet"),
+        (lambda: _feeder(pallet_standard="EU"), "only to shape pallet"),
+    ],
+)
+def test_pallet_misuse_refused(build: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        build()
+
+
+@pytest.mark.asyncio
+async def test_listed_pallet_survives_adding_another_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("feagi_mcp.mujoco_scene_control.discover_endpoint", lambda _c: _endpoint())
+    listed = [
+        {"id": "listed", "shape": "pallet", "pallet_standard": "EU", "size_mm": [1200, 800, 144]},
+        {"id": "bare", "shape": "pallet", "pallet_standard": "US"},
+    ]
+    posted: list[dict[str, Any]] = []
+
+    async def poster(_url: str, payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+        posted.append(payload)
+        return {"ok": True, "result": {"objects": listed}}
+
+    result = await MujocoSceneControl(poster=poster).add_scene_object(_pallet())
+    assert result["ok"] is True
+    assert posted[-1]["objects"] == [*listed, _pallet()]
+
+
+def test_pallet_docs_round_trip_with_controller() -> None:
+    first = _controller_parse([_pallet(), _pallet(object_id="eu", pallet_standard="EU")])
+    assert first["ok"] is True, first
+    us, eu = first["items"]
+    assert (us["pallet_standard"], us["size_mm"]) == ("US", [1219.2, 1016.0, 120.904])
+    assert (eu["pallet_standard"], eu["size_mm"]) == ("EU", [1200.0, 800.0, 144.0])
+    again = _controller_parse(first["items"])
+    assert again["items"] == first["items"], again

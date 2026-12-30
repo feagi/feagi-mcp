@@ -19,6 +19,8 @@ from feagi_mcp.feagi_client import _looks_like_cortical_id
 
 #: Scalar string arguments (``None`` allowed) per tool.
 _SCALARS: dict[str, tuple[str, ...]] = {
+    "explain_cortical_area_naming": ("cortical_id",),
+    "interpret_cortical_id": ("cortical_id",),
     "monitor_activity": ("area_id",),
     "get_connectivity": ("src_area", "dst_area"),
     "get_memory_area_runtime_config": ("cortical_id",),
@@ -58,6 +60,7 @@ _SCALARS: dict[str, tuple[str, ...]] = {
     "get_sensor_snapshot_last": ("cortical_id",),
     "inspect_neuron_state_at": ("cortical_id",),
     "list_memory_neurons": ("cortical_id",),
+    "inspect_memory_neuron": ("cortical_id",),
     "delete_memory_neurons": ("area",),
     "get_voxel_neurons": ("cortical_id",),
     "list_area_synapses": ("cortical_area_id", "destination_area"),
@@ -92,8 +95,6 @@ _STIMULI_ENTRIES: dict[str, str] = {
 #: Tools with an area argument that is deliberately not resolved here (name -> reason).
 SKIPPED: dict[str, str] = {
     "record_spikes": "areas may be region refs; the client already resolves names and regions",
-    "explain_cortical_area_naming": "explains the id text itself; a name has nothing to explain",
-    "interpret_cortical_id": "decodes the id text itself",
     "create_cortical_area": "cortical_id is a new id to assign, not an existing area",
     "get_connectivity_summary": "src_filter/dst_filter are substring filters, not area refs",
     "list_cortical_areas": "cortical_id_contains is a substring filter",

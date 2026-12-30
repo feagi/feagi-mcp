@@ -9,42 +9,41 @@ the release artifact; the author supplies meaning (code, sign, function) and mea
 
 1. Read: `get_block_datasheet(item_id, version)`. Note each port's `dir`, `shape`, `code`, `kind`, `signed`,
    `frame`, `positioning`, `hold`, `zero`, `positive`, `if_silent`, `fits`, `min_bins_that_pass`,
-   `drive`, `latency_bursts`, and the `burst` timestep the block was built for, plus
+   `drive`, `latency_bursts`, the `burst` timestep the block was built for, plus
    `host_requirements`, `characterised_on` and `dependencies`. Null is Unknown, not a pass.
 2. Inspect your own devices (`get_agent_device_registrations`, `list_io_areas_compact`): which of
    your areas can play each port, with what code and bins.
 3. Design the adapter (port to port glue, your robot's names live only here). Have it reviewed by the
-   architect before any build. If your burst rate differs from the datasheet's, say so in the design.
+   architect before any build. If your neural step rate differs from the datasheet's, say so in the design.
 4. Build the adapter. Do not edit the block's internal areas; if a port does not fit, report it.
 5. Per port: `check_port_contract(port_row, area_id, live_code=..., live_bins=...)`. For a live IPU
-   or OPU it compares kind and signed (decoded from the cortical id), frame and positioning (live
+   or OPU it compares kind and signed (from the area record), frame and positioning (live
    `encoding_type`, `encoding_format`), X/Y per device (`dev_count` multiplies X) and Z depth against
    `fits`; the result adds advisory text on conversions, never wiring. A fail names the datasheet
    number and your observed number; a null datasheet value is `skipped: datasheet states no value`.
-   Nothing is fixed silently. Sign: run `auto_polarity_probe` and compare with `positive` by hand.
-6. Optional latency check: pass `latency_probe`; it changes live activity, so run it with no experiment live.
+   Sign: run `auto_polarity_probe` and compare with `positive` by hand.
+6. Optional latency check: pass `latency_probe`; it changes live activity: run it with no experiment live.
 7. Run the datasheet's `acceptance` (tool, expectation, conditions) and quote its numbers.
 
 ## Choose and adapt a block
 
 - **Choosing among matches:** open each, then prefer a block that has a datasheet, whose
   `characterised_on` and `host_requirements` resemble your host, whose `burst` timestep is nearest
-  yours, and that has the fewest `dependencies`. A null field is Unknown, not a pass. Recommend one or two and say why; never claim a fit to an uncharacterised body.
+  yours, and that has the fewest `dependencies`. Recommend one or two and say why; never claim a fit to an uncharacterised body.
 - **Reading `fits` and `min_bins_that_pass`:** `fits` lists device kinds the port natively matches
-  (advisory, never wiring). `min_bins_that_pass` is the fewest bins that still pass acceptance; with
-  fewer bins the port cannot be used as is.
-- **Burst-rate mismatch:** derive your own burst rate from the body and keep it. If the block's
+  (advisory, never wiring). With fewer than `min_bins_that_pass` bins the port cannot be used as is.
+- **Neural step rate mismatch:** derive your own neural step rate from the body and keep it. If the block's
   `burst` differs, name both rates and run the block at yours (Studio warns the same way). Never
   edit its internal areas.
 - **Without Studio:** `get_block_datasheet` and `check_port_contract` run only through Studio. Without it,
-  ask the user for the block's datasheet and compare each port with `list_io_areas_compact` by hand,
-  and say the contract was not machine-checked.
+  ask the user for the datasheet and compare each port with `list_io_areas_compact` by hand,
+  and say it was not machine-checked.
 - **After merging:** test that the block works alone and combined: loaded without the blocks it does not
   depend on, it passes its acceptance check; then the same check passes with all blocks combined.
 
 ## Propose publishing what just worked
 
-When a check in the conversation passes (an acceptance check, a probe or a trial that meets its goal), propose publishing the region or regions that produced that result, and only those. Never propose a region that has no passed result behind it. In one or two sentences, say what passed (numbers), which region, what others could use it for (from its ports), and whether Brain Hub already has a similar block (from `search_brain_hub_genomes`). If robot-specific rows sit inside it, say the adapter must be split off first, and offer to do that. Offer to package it with a measured datasheet (below). Once per result. Not while troubleshooting; not again after a no. Published versions can't be edited or deleted, only superseded; the creator can make them private later, but copies already made stay. Connectomes carry learned data and need two-step consent. The user publishes in Studio (Publish version…); never publish for them.
+When a check in the conversation passes (an acceptance check, a probe or a trial that meets its goal), propose publishing the region or regions that produced that result, and only those. Never propose a region that has no passed result behind it. In one or two sentences, say what passed (numbers), which region, what others could use it for (from its ports), and whether Brain Hub already has a similar block (from `search_brain_hub_genomes`). If robot-specific rows sit inside it, say the adapter must be split off first, and offer to do that. Offer to package it with a measured datasheet (below). Once per result; not while troubleshooting or after a no. Published versions can't be edited or deleted, only superseded; the creator can make them private later, but copies already made stay. Connectomes carry learned data and need two-step consent. The user publishes in Studio (Publish version…); never publish for them.
 
 ## Publish a block with its datasheet
 
@@ -65,7 +64,10 @@ When a check in the conversation passes (an acceptance check, a probe or a trial
 1. Call `get_region_circuit(region_id)`. Show the user in chat the region boundary: inputs and
    outputs, the designated lists, and any IPU/OPU members.
 2. Propose ports: Custom areas, direct members of the region. A port may be both-way (under
-   inputs and outputs, accepting mappings both ways); identity is direction + name. IPU/OPU
+   inputs and outputs, accepting mappings both ways). A draft row matches its port by direction +
+   `area_id`, else (no id) by direction + name; unmatched rows are dropped and listed in
+   `dropped_ports` (tell the user). Save the preview's `author_datasheet` back as the draft.
+   `area_id` is artifact-local: it changes when the block is merged into another brain. IPU/OPU
    areas inside mean the adapter is mixed in: split it first.
 3. Propose the datasheet author fields (above) from the design notebook and measurements.
 4. Ask the user to confirm ports and fields in chat.
@@ -82,22 +84,21 @@ When a check in the conversation passes (an acceptance check, a probe or a trial
    (packaging only) and the Publish dialog opens with the form filled in. The live region is not
    modified. Terms acceptance, media and the Publish button are not in `form`.
 7. Say that NOTHING IS PUBLISHED: the user accepts the terms and presses Publish in Studio.
-   Never claim or attempt to publish; published versions cannot be edited, only superseded. The
-   creator can make the work private later, but copies people already made cannot be taken back. If the user
-   asks for help publishing, have the form ready first (steps 5 and 6).
+   Never claim or attempt to publish; published versions cannot be edited, only superseded; copies
+   already made cannot be taken back. If the user asks for help publishing, have the form ready first.
 8. Package once per region; reuse the returned working genome id for later preview and draft edits.
 9. After the user publishes, offer to read the datasheet back with `get_block_datasheet`.
 
 ## Field reference (author and measured fields)
 
-Strings are plain text, at most 2000 characters. Whole document at most 128 KB. Unknown keys are
-rejected. Port rows are matched by `name` (the area name in the artifact).
+Strings are plain text, <= 2000 chars. Whole document at most 128 KB. Unknown keys are
+rejected. Port rows are matched by `area_id`, else `name` (see "Package a region").
 
 | Field | Meaning | Limit |
 |---|---|---|
 | `format` | `"feagi.datasheet/1"` | required |
 | `block.name`, `block.behavior` | name; one sentence on what it does | |
-| `ports[].name` | area name of a designated input or output | 1..64 ports |
+| `ports[].name`, `area_id` | area name of a designated input or output; optional id (non-empty, <= 200 chars) | 1..64 ports |
 | `ports[].function` | what the port does for the block | text, mandatory |
 | `ports[].code` | `binary`, `thermometer`, `one-hot`, `value plane`, `rate` | enum, mandatory |
 | `ports[].code_source` | `measured` or `stated` | enum, mandatory |
@@ -121,20 +122,20 @@ rejected. Port rows are matched by `name` (the area name in the artifact).
 | `notes[]` | `body`, `text`: informative, non-binding | 10 |
 
 Generated by Composer and ignored if sent: `level`, `burst`, `dependencies` (modulators with their
-driver areas, frozen plastic pairs), and per port `area_id`, `dir`, `shape`, `bins`, `drive`
+driver areas, frozen plastic pairs), and per port `dir`, `shape`, `bins`, `drive`
 (threshold, psp, leak, refractory, accumulate, rules), `latency_bursts`. Device-specific bin order
 goes in `notes`, not on a port.
 
 ## Writing the encoding fields
 
 - Mandatory keys must be present on every port. `null` means unknown and still publishes; an absent
-  key blocks publish. Unknown is an explicit value: write it, don't guess.
+  key blocks publish. Write unknown explicitly; don't guess.
 - A Custom port carries no encoding flag in its id, so its `code` is measured or stated, never
   read from the area. Set `code_source` to say which. Measure code and hold with a
   stimulus (`stimulate_area`, `hold_stimulus`, `monitor_activity`): which bins fire for a
   value, and how long they stay.
 - Block bins and device bins are different. A port's Z is the block's bins; an IPU or OPU has its own
-  Z. The adapter converts between them; the datasheet never carries device bin order.
+  Z. The adapter converts between them.
 - Per-joint motor port layout: for joint i (base to tip) x = 2i is increase and 2i+1 decrease, y = 1,
   z = the host's step level; the adapter permutes channels and swaps a joint's columns if its sign is negative.
 - Kind, frame and positioning mirror `IOCorticalAreaConfigurationFlag`; use these exact spellings.

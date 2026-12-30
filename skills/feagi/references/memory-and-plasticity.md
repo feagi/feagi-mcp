@@ -108,9 +108,9 @@ come back in `get_memory_area_runtime_config` under `lifecycle_totals`.
   presentations land on stored neurons; near 0 means every presentation looks new. It is
   `null` when nothing was presented or the counters are absent. `interval_s` is capped at the
   foreground tool-call budget (50 s); for a longer window diff `lifecycle_totals` yourself.
-- **Per-neuron history**: `list_memory_neurons(cortical_id, detail=true)` adds, for the page,
-  `creation_burst`, `last_activation_burst`, `activation_count`, `lifespan` (remaining
-  bursts), `is_long_term`. Default off.
+- **Per-memory history**: each entry of `list_memory_neurons(cortical_id)` `memories` has its
+  `number`, `is_long_term`, `times_recalled`, `bursts_since_last_recall`,
+  `bursts_since_formed` and `bursts_left`.
 - **Cleanup**: `delete_memory_neurons(area, neuron_ids)` removes the listed neurons with their
   synapses and replay frames; the area's other neurons are untouched, and ids not in that
   area are refused (nothing is deleted). Cleanup for test residue, not a learning mechanism.

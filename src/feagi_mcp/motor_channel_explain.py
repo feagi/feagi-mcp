@@ -62,7 +62,9 @@ class ExplainClient(Protocol):
     ) -> dict[str, Any]: ...
     async def get_cortical_id_name_mapping(self) -> dict[str, Any]: ...
     async def get_fire_ledger_areas_window_config(self) -> dict[str, Any]: ...
-    async def get_fire_history(self, area_ids: list[str], bursts: int) -> dict[str, Any]: ...
+    async def get_fire_history(
+        self, area_ids: list[str], bursts: int, since: int | None = None, until: int | None = None
+    ) -> dict[str, Any]: ...
 
 
 @dataclass
@@ -336,7 +338,8 @@ async def _tracked_frames(
         by_window.setdefault(int(tracked[area_id]), []).append(area_id)
     frames: dict[str, dict[int, list[list[int]]]] = {}
     for window, ids in by_window.items():
-        payload = await client.get_fire_history(ids, window)
+        # the window keeps the recording as it is; only the asked burst is read
+        payload = await client.get_fire_history(ids, window, since=burst, until=burst)
         areas = payload.get("areas")
         current = payload.get("current_burst")
         if payload.get("error") or not isinstance(areas, dict) or not isinstance(current, int):
@@ -450,6 +453,12 @@ async def explain_channel(
         if error:
             unread[w.name] = error
     out["writers"] = [writer_row(w, area, channel, reg, inhibitors[w.area_id]) for w in writers]
+    if scan.read_errors and not writers:
+        # nothing found is not evidence of nothing there when voxels could not be read
+        out["writers"] = None
+        out["writers_unread"] = (
+            f"the channel's connections could not be read: {scan.read_errors[0]}"
+        )
     if len(writers) > 1:
         out["writer_relations"] = writer_relations(writers, inhibitors)
     if unread:
@@ -474,6 +483,8 @@ def lint_channel(explained: dict[str, Any]) -> list[dict[str, Any]]:
     warnings: list[dict[str, Any]] = []
     writers = explained["writers"]
     where = {"area": explained["area"], "channel": explained["channel"]}
+    if writers is None:
+        return [{**where, "code": "writers_unread", "detail": explained["writers_unread"]}]
     if not writers:
         warnings.append(
             {

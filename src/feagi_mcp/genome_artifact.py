@@ -6,8 +6,13 @@ import json
 from pathlib import Path
 from typing import Any, Protocol
 
+from feagi.genome.artifact import is_binary_genome  # type: ignore[import-untyped]
+
 GENOME_ARTIFACT_EXTENSION = ".genome"
 GENOME_ARTIFACT_MEDIA_TYPE = "application/vnd.feagi.genome+json"
+#: Media type of FEAGI's own genome format, which only FEAGI reads.
+BINARY_GENOME_MEDIA_TYPE = "application/vnd.feagi.genome"
+BINARY_GENOME_MESSAGE = "This genome is in FEAGI's own format, which can't be read here."
 
 
 class GenomeArtifactCodec(Protocol):
@@ -52,7 +57,9 @@ JSON_GENOME_ARTIFACT_CODEC = JsonGenomeArtifactCodec()
 
 
 def decode_genome_artifact(artifact: bytes) -> dict[str, Any]:
-    """Decode bytes using the current explicitly selected artifact codec."""
+    """Decode a JSON genome artifact; FEAGI's own format raises ``ValueError``."""
+    if is_binary_genome(artifact):
+        raise ValueError(BINARY_GENOME_MESSAGE)
     return JSON_GENOME_ARTIFACT_CODEC.decode(artifact)
 
 
@@ -70,6 +77,8 @@ def is_genome_artifact_file_name(file_name: str | None) -> bool:
 
 
 __all__ = [
+    "BINARY_GENOME_MEDIA_TYPE",
+    "BINARY_GENOME_MESSAGE",
     "GENOME_ARTIFACT_EXTENSION",
     "GENOME_ARTIFACT_MEDIA_TYPE",
     "JSON_GENOME_ARTIFACT_CODEC",
@@ -77,5 +86,6 @@ __all__ = [
     "JsonGenomeArtifactCodec",
     "decode_genome_artifact",
     "encode_genome_artifact",
+    "is_binary_genome",
     "is_genome_artifact_file_name",
 ]

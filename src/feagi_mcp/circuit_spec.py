@@ -61,8 +61,6 @@ reset to 0 on fire; an area's PSP times a mapping's PSC multiplier is the input 
 
 from __future__ import annotations
 
-import base64
-import binascii
 import math
 from collections.abc import Callable
 from typing import Any
@@ -267,18 +265,12 @@ MEMORY_PSP_DEFAULT_WARNING = (
 )
 
 
-def is_memory_cortical_id(cortical_id: Any) -> bool:
-    """True when the id is a MEMORY area id: byte 0 of the decoded 8-byte id is ``m``.
+def is_memory_area(record: Any) -> bool:
+    """True when a FEAGI area record says it is a memory area (``cortical_group`` MEMORY).
 
-    Live ids are base64 of 8 bytes, so the type is never read from the base64 text itself.
+    The id does not say: custom and memory areas have the same kind of id.
     """
-    if not isinstance(cortical_id, str) or not cortical_id.strip():
-        return False
-    try:
-        raw = base64.b64decode(cortical_id.strip(), validate=True)
-    except (binascii.Error, ValueError):
-        return False
-    return len(raw) == 8 and raw[0] == ord("m")
+    return isinstance(record, dict) and str(record.get("cortical_group", "")).upper() == "MEMORY"
 
 
 def _is_int(v: Any) -> bool:
@@ -2263,9 +2255,16 @@ async def _run_plan(
             morph = r["morphology_id"]
             bad_src = morph == "associative_memory" and src not in own
             bad_dst = morph == "episodic_memory" and dst not in own
-            if (bad_src and not is_memory_cortical_id(ids[src])) or (
-                bad_dst and not is_memory_cortical_id(ids[dst])
-            ):
+            if not (bad_src or bad_dst):
+                continue
+            end = ids[src] if bad_src else ids[dst]
+            record = await client.fetch_cortical_area_properties(end)
+            if _is_error(record):
+                return {
+                    "created": created,
+                    "failed": {"step": "read live areas", "detail": record},
+                }
+            if not is_memory_area(record):
                 return {
                     "created": created,
                     "failed": {
@@ -2327,15 +2326,6 @@ async def _run_plan(
             return {
                 "created": created,
                 "failed": {"step": f"create_cortical_area {a['name']}", "detail": res},
-            }
-        if a["cortical_type"] == "MEMORY" and not is_memory_cortical_id(cid):
-            return {
-                "created": created,
-                "failed": {
-                    "step": f"create_cortical_area {a['name']}",
-                    "error": "MEMORY area got a non-memory id (decoded byte 0 must be 'm')",
-                    "cortical_id": cid,
-                },
             }
         rejected = res.get("rejected_properties")
         if rejected:

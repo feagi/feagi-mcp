@@ -2,7 +2,7 @@
   "name": "feagi",
   "displayName": "FEAGI Neural Monitor",
   "description": "Observe and control FEAGI neural systems for LLM-assisted circuit design",
-  "version": "0.1.17",
+  "version": "0.2.0",
   "publisher": "neuraville",
   "categories": ["AI", "Robotics", "Science"],
   "keywords": ["feagi", "neural", "brain", "robotics", "mcp", "ai"],
@@ -113,7 +113,7 @@
     {
       "name": "download_genome",
       "category": "genome",
-      "description": "Download complete genome configuration"
+      "description": "Save the current genome to a .genome file"
     },
     {
       "name": "download_connectome",

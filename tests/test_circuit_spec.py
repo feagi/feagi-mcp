@@ -1082,6 +1082,11 @@ class MemBrain(FakeBrain):
         self.live[cid] = kw["name"]
         return {"cortical_id": cid, "rejected_properties": {}}
 
+    async def fetch_cortical_area_properties(self, cortical_id: str) -> dict[str, Any]:
+        # the fake's memory ids are the ones _b64_id(b"m") makes
+        memory = cortical_id == _b64_id(b"m")
+        return {"cortical_group": "MEMORY" if memory else "CUSTOM"}
+
     async def update_cortical_area(self, cid: str, updates: dict[str, Any]) -> dict[str, Any]:
         self.log.append(("area_update", (cid, updates)))
         return {"success": True}
@@ -1295,17 +1300,12 @@ class RealIdBrain(MemBrain):
         return {"cortical_id": cid, "rejected_properties": {}}
 
 
-def test_is_memory_cortical_id_decodes_bytes_not_text() -> None:
-    from feagi_mcp.circuit_spec import is_memory_cortical_id
+def test_memory_area_is_told_by_its_record_not_its_id() -> None:
+    from feagi_mcp.circuit_spec import is_memory_area
 
-    assert is_memory_cortical_id(_b64_id(b"m"))
-    assert not is_memory_cortical_id(_b64_id(b"c"))
-    # base64 text of a custom id that happens to start with the letter 'm'
-    import base64
-
-    tricky = base64.b64encode(b"cmmmmmm\x01").decode()
-    assert not is_memory_cortical_id(tricky)
-    assert not is_memory_cortical_id("m_Mem") and not is_memory_cortical_id(None)
+    assert is_memory_area({"cortical_group": "MEMORY"})
+    assert not is_memory_area({"cortical_group": "CUSTOM", "cortical_id": _b64_id(b"m")})
+    assert not is_memory_area({}) and not is_memory_area(None)
 
 
 async def test_execute_plan_builds_memory_area_with_real_base64_id() -> None:

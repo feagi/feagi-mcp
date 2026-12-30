@@ -72,13 +72,13 @@ pre-fill the port rows suggested for a Hub datasheet ([hub-block-datasheet.md](h
 A cortical area is a 3D grid of voxels, `[width, height, depth]` (X, Y, Z), each holding one
 or more neurons (`neurons_per_voxel`). Every area sits at a 3D anchor, `coordinates_3d`.
 
-| Type | ID first byte | What it is |
-|---|---|---|
-| IPU | `i` | Input area fed by an agent's sensor (camera, joint position, IMU, text, audio). Shape follows the device: X is usually device channels. |
-| OPU | `o` | Output area read by an agent's actuator (servo, motor, text out). |
-| CUSTOM | `c` | General processing area you design. |
-| MEMORY | `m` | Memory area. FEAGI grows memory neurons from patterns arriving over `episodic_memory` mappings. |
-| CORE | `_` | Built-in system areas such as power, death, pain, pleasure, fear, fatigue, hope. Do not delete. |
+| Type | What it is |
+|---|---|
+| IPU | Input area fed by an agent's sensor (camera, joint position, IMU, text, audio). Shape follows the device: X is usually device channels. |
+| OPU | Output area read by an agent's actuator (servo, motor, text out). |
+| CUSTOM | General processing area you design. |
+| MEMORY | Memory area. FEAGI grows memory neurons from patterns arriving over `episodic_memory` mappings. |
+| CORE | Built-in system areas such as power, death, pain, pleasure, fear, fatigue, hope. Do not delete. |
 
 `list_cortical_areas(cortical_type=...)` accepts IPU, OPU, CORE, CUSTOM, MEMORY, SENSORY, and
 MOTOR. Name filters accept aliases: `vision`, `simple vision`, and `camera` match the vision
@@ -95,15 +95,15 @@ flags `dimension_dev_count_mismatch` when the width is not `per_device_x * dev_c
 
 ## Cortical area IDs
 
-An ID is 8 bytes, sent as standard base64 (12 characters ending in `=`).
+An ID is 8 bytes, sent as URL-safe base64 (12 characters ending in `=`; it may hold `-` and
+`_`). Take an ID from a create reply or a list; never build or parse one.
 
-- Byte 0: the kind letter from the table above.
-- For IPU/OPU: bytes 0-3 are the subtype, flag bits encode the I/O configuration (framing,
-  positioning, `subunit_index` in bits 4-7 of bytes 4-5), and bytes 6-7 hold the
-  little-endian `unit_index` (the device group).
-- Decode any ID without a network call: `interpret_cortical_id()`.
-- Compute the ID an agent's coder will bind to: `compute_io_cortical_id()`. Create that exact
-  area with `create_io_area_for_unit()`, which also verifies the assigned ID.
+- The area record says what an area is: `cortical_group` (IPU, OPU, CUSTOM, MEMORY, CORE,
+  MODULATOR) and, for IPU/OPU, `cortical_subtype`, `unit_id` (the device group), `subunit_id`
+  and the coding (`coding_signage`, `encoding_type`, `encoding_format`).
+- `interpret_cortical_id()` returns those I/O fields for one area.
+- Create the area an agent's coder binds to with `create_io_area_for_unit()` and take the ID
+  from its reply.
 - `explain_cortical_area_naming()` explains why an I/O area has its title (for example
   `ungrouped-1`).
 

@@ -32,7 +32,9 @@ def _ok(data: Any) -> MagicMock:
 
 # ---- 1. create_io_area_for_unit
 async def test_io_area_channels_is_total_width_and_name_applied(client: FeagiClient) -> None:
-    client._client.post.return_value = _ok({"cortical_id": "aWNudAEAAAA="})
+    client._client.post.return_value = _ok(
+        {"areas": [{"cortical_id": "aWNudAEAAAA=", "subunit_id": 0}]}
+    )
     client.update_cortical_area = AsyncMock(return_value={"success": True})  # type: ignore[method-assign]
     res = await client.create_io_area_for_unit(
         name="Wanted", subtype="icnt", channels=7, depth=1, device_count=7
@@ -40,10 +42,9 @@ async def test_io_area_channels_is_total_width_and_name_applied(client: FeagiCli
     body = client._client.post.call_args.kwargs["json"]
     assert body["per_device_dimensions"][0] == 1 and body["device_count"] == 7
     assert body["per_device_dimensions"][0] * body["device_count"] == 7
-    client.update_cortical_area.assert_awaited_once_with(
-        "aWNudAEAAAA=", {"cortical_name": "Wanted"}
-    )
-    assert res["name_result"] == {"success": True}
+    assert body["cortical_name"] == "Wanted"
+    client.update_cortical_area.assert_not_awaited()
+    assert "name_result" not in res
 
 
 async def test_io_area_uneven_channels_is_an_error(client: FeagiClient) -> None:

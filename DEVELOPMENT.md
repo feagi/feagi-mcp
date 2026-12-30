@@ -174,6 +174,14 @@ Publishing matches **feagi-python-sdk**: create a **GitHub Release** (with a tag
 
 **Repository settings:** configure a `pypi` environment and the `PYPI_PASSWORD_TOKEN` secret (same pattern as the Python SDK). Optional: **Trusted Publishing** on PyPI for this project; the workflow includes `id-token: write` for OIDC if you switch the publish action later.
 
+**feagi-core first:** `pyproject.toml` pins `feagi-core` exactly. When the Python SDK version is raised, raise the pin in the same change; otherwise a development Studio cannot install the two checkouts together and Hey FEAGI's setup fails. Then release in this order:
+
+1. Publish `feagi-core` from `feagi-python-sdk`.
+2. Run `uv lock` here, so `uv.lock` holds the published version.
+3. Publish `feagi-mcp`. The workflow stops when the pin is not the newest `feagi-core` on PyPI.
+
+`python scripts/check_sdk_pin.py` compares the pin with the SDK checkout next to this one; the test suite runs the same check.
+
 ```bash
 # Local sanity check (optional)
 pytest

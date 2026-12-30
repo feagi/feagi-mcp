@@ -1,0 +1,386 @@
+{
+ "about": "Rules both stimulus loops follow (feagi-mcp and Studio's Trainer). The two copies of this file are identical. Times are on a fake clock. calls: exact number of calls, null: any.",
+ "cases": [
+  {
+   "name": "one trigger",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": null,
+   "repeats": 1,
+   "events": [],
+   "expect": {
+    "calls": 1,
+    "ended": "finished"
+   }
+  },
+  {
+   "name": "hold of 10",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 10,
+   "events": [],
+   "expect": {
+    "calls": 10,
+    "ended": "finished"
+   }
+  },
+  {
+   "name": "hold of 60 at 30 Hz",
+   "rate_hz": 30,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 60,
+   "events": [],
+   "expect": {
+    "calls": 60,
+    "ended": "finished"
+   }
+  },
+  {
+   "name": "hold of 200 at 100 Hz",
+   "rate_hz": 100,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 200,
+   "events": [],
+   "expect": {
+    "calls": 200,
+    "ended": "finished"
+   }
+  },
+  {
+   "name": "start 5 bursts ahead",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 5,
+   "offsets": [
+    0
+   ],
+   "period": null,
+   "repeats": 1,
+   "events": [],
+   "expect": {
+    "calls": 1,
+    "ended": "finished",
+    "first_call_after_s": 0.08
+   }
+  },
+  {
+   "name": "every other burst",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0,
+    2,
+    4,
+    6,
+    8
+   ],
+   "period": null,
+   "repeats": 1,
+   "events": [],
+   "expect": {
+    "calls": 5,
+    "ended": "finished"
+   }
+  },
+  {
+   "name": "two voxel sets in one burst go in one call",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0,
+    0
+   ],
+   "period": null,
+   "repeats": 1,
+   "events": [],
+   "expect": {
+    "calls": 1,
+    "ended": "finished"
+   },
+   "note": "both entries are due in the same burst"
+  },
+  {
+   "name": "long hold on a motor area has no maximum",
+   "rate_hz": 50,
+   "motor_area": true,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 40000,
+   "events": [],
+   "expect": {
+    "calls": 40000,
+    "ended": "finished"
+   },
+   "note": "fake clock, 800 s"
+  },
+  {
+   "name": "endless is refused",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": null,
+   "events": [],
+   "expect": {
+    "refused": true
+   }
+  },
+  {
+   "name": "slow answers are not made up for",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 100,
+   "events": [
+    {
+     "at_s": 0.5,
+     "kind": "answers_take",
+     "seconds": 0.2
+    },
+    {
+     "at_s": 1.5,
+     "kind": "answers_take",
+     "seconds": 0.005
+    }
+   ],
+   "expect": {
+    "max_calls": 100,
+    "ended": "deadline_or_finished",
+    "max_duration_s": 2.52,
+    "max_calls_in_flight": 1
+   }
+  },
+  {
+   "name": "cancel",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "cancel"
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "cancelled",
+    "end_within_s": 0.05
+   }
+  },
+  {
+   "name": "owner hangs, motor",
+   "rate_hz": 50,
+   "motor_area": true,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "owner_stops_beating"
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "owner_silent",
+    "end_within_s": 0.6
+   }
+  },
+  {
+   "name": "owner hangs, other area",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "owner_stops_beating"
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "owner_silent",
+    "end_within_s": 1.1
+   }
+  },
+  {
+   "name": "FEAGI stops answering",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "feagi_silent"
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "feagi_lost",
+    "end_within_s": 0.6
+   }
+  },
+  {
+   "name": "brain paused",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "pause"
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "paused",
+    "end_within_s": 0.6
+   },
+   "note": "after a resume nothing starts again by itself"
+  },
+  {
+   "name": "area deleted",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "area_deleted"
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "area_changed",
+    "end_within_s": 0.6
+   }
+  },
+  {
+   "name": "area resized",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "area_resized"
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "area_changed",
+    "end_within_s": 0.6
+   }
+  },
+  {
+   "name": "another brain",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "brain_replaced"
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "brain_changed",
+    "end_within_s": 0.6
+   }
+  },
+  {
+   "name": "computer slept",
+   "rate_hz": 50,
+   "motor_area": false,
+   "start_offset": 0,
+   "offsets": [
+    0
+   ],
+   "period": 1,
+   "repeats": 1000,
+   "events": [
+    {
+     "at_s": 1,
+     "kind": "loop_stands_still",
+     "seconds": 5
+    }
+   ],
+   "expect": {
+    "calls": null,
+    "ended": "owner_silent_or_clock_jump",
+    "end_within_s": 0.6
+   },
+   "note": "nothing is sent after it wakes"
+  }
+ ]
+}

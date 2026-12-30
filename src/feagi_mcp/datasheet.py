@@ -18,7 +18,7 @@ import re
 from pathlib import Path
 from typing import Any, TypeGuard
 
-from feagi_mcp.cortical_id_decode import decode_cortical_id_interpretation
+from feagi_mcp.cortical_id_decode import io_area_fields
 
 DATASHEET_FORMAT = "feagi.datasheet/1"
 
@@ -140,6 +140,7 @@ PRECISION_SOURCES = ("measured", "default")
 GENERATED_PORT_KEYS = frozenset(
     {"area_id", "dir", "shape", "drive", "latency_bursts", "bins", *PORT_FIT_KEYS}
 )
+MAX_AREA_ID_CHARS = 200
 _PORT_TEXT_KEYS = ("function", "hold", "zero", "positive", "if_silent", "quantity", "unit", "range")
 _FITS_KEYS = frozenset({"io_kind", "frame", "positioning", "min_bins", "note"})
 
@@ -220,8 +221,9 @@ def validate_author_fields(doc: Any) -> list[str]:
     """Return problems in the author and measured fields of a datasheet draft (empty = valid).
 
     Mirrors the ``feagi.datasheet/1`` contract: enums, text and list caps, document size, and
-    unknown keys. Generated fields (``level``, ``burst`` and per port ``area_id``,
-    ``shape``, ``drive``, ``latency_bursts``) are ignored, not validated and not an error.
+    unknown keys. Generated fields (``level``, ``burst`` and per port ``shape``, ``drive``,
+    ``latency_bursts``) are ignored, not validated and not an error. A port ``area_id`` is
+    optional and, when present, must be a non-empty string; it identifies the port before name.
     Every port ``dir`` is required and must be ``"in"`` or ``"out"``.
     Structural agreement with the release artifact is checked by Composer, not here.
     """
@@ -243,21 +245,10 @@ def validate_author_fields(doc: Any) -> list[str]:
         _check_object(doc["block"], _BLOCK_KEYS, "block", ("name", "behavior"), out)
 
     if "ports" in doc:
-        seen: set[tuple[Any, Any]] = set()
-        for i, port in enumerate(_check_list(doc["ports"], "ports", MAX_PORTS, out)):
+        ports_in = _check_list(doc["ports"], "ports", MAX_PORTS, out)
+        for i, port in enumerate(ports_in):
             _validate_port(port, f"ports[{i}]", out)
-            if isinstance(port, dict) and isinstance(port.get("name"), str):
-                # Port identity is (dir, name). _validate_port already rejected a
-                # missing or invalid dir, so this path only sees "in" or "out".
-                direction = port.get("dir")
-                if direction in PORT_DIR_ENUM:
-                    key = (direction, port["name"])
-                    if key in seen:
-                        out.append(
-                            f"ports[{i}].name: {port['name']!r} is listed twice under "
-                            f"dir {direction!r}"
-                        )
-                    seen.add(key)
+        _check_port_duplicates(ports_in, out)
 
     if "host_requirements" in doc:
         for i, item in enumerate(
@@ -539,6 +530,40 @@ def _check_pose(pose: Any, where: str, used: set[str], out: list[str]) -> None:
             out.append(f"{where}.{key}: must be a finite number of degrees")
 
 
+def _port_id(port: Any) -> str | None:
+    """The row's valid ``area_id`` (non-empty string within the cap), else None."""
+    aid = port.get("area_id") if isinstance(port, dict) else None
+    return aid if isinstance(aid, str) and 0 < len(aid) <= MAX_AREA_ID_CHARS else None
+
+
+def _check_port_duplicates(ports: list[Any], out: list[str]) -> None:
+    """Composer's duplicate rule: same (dir, area_id), or same (dir, name) when either lacks an id.
+
+    Two rows with the same name but different ids (both present) are distinct ports.
+    """
+    rows: list[tuple[int, Any, str, str | None]] = []
+    for i, port in enumerate(ports):
+        if (
+            isinstance(port, dict)
+            and isinstance(port.get("name"), str)
+            and port.get("dir") in PORT_DIR_ENUM
+        ):
+            rows.append((i, port["dir"], port["name"], _port_id(port)))
+    for n, (i, direction, name, aid) in enumerate(rows):
+        for j, other_dir, other_name, other_id in rows[:n]:
+            if other_dir != direction:
+                continue
+            if aid is not None and aid == other_id:
+                out.append(
+                    f"ports[{i}].area_id: {aid!r} is listed twice under dir {direction!r} "
+                    f"(also ports[{j}])"
+                )
+                break
+            if (aid is None or other_id is None) and name == other_name:
+                out.append(f"ports[{i}].name: {name!r} is listed twice under dir {direction!r}")
+                break
+
+
 def _validate_port(port: Any, where: str, out: list[str]) -> None:
     if not isinstance(port, dict):
         out.append(f"{where}: must be an object")
@@ -549,6 +574,10 @@ def _validate_port(port: Any, where: str, out: list[str]) -> None:
         out.append(f"{where}.name: required, the port's area name")
     elif len(name) > MAX_TEXT_CHARS:
         out.append(f"{where}.name: exceeds {MAX_TEXT_CHARS} chars")
+    if "area_id" in port and _port_id(port) is None:
+        out.append(
+            f"{where}.area_id: must be a non-empty string of at most {MAX_AREA_ID_CHARS} chars"
+        )
     if port.get("dir") not in PORT_DIR_ENUM:
         out.append(
             f'{where}.dir: is required and must be "in" or "out": '
@@ -748,16 +777,15 @@ def _triplet(value: Any) -> list[int] | None:
     return None
 
 
-def live_area_from_properties(
-    props: dict[str, Any], cortical_id: str | None = None
-) -> dict[str, Any]:
+def live_area_from_properties(props: dict[str, Any]) -> dict[str, Any]:
     """Project ``get_area_parameters`` / ``inspect_cortical_area`` output to the live-area keys.
 
     Reads only what FEAGI reports. ``code`` and ``bins`` are not in the genome for custom
     areas; the caller supplies them (``live_area['code']`` / ``live_area['bins']``). For an
-    IPU or OPU the kind, signed, and the flag's frame and positioning come from the decoded
-    cortical id (``cortical_id``, else ``props['cortical_id']``); the live ``encoding_type``
-    (frame) and ``encoding_format`` (positioning) from FEAGI confirm them. ``shape`` stays the
+    IPU or OPU the kind, signed, frame and positioning come from ``cortical_group``,
+    ``coding_signage``, ``encoding_type`` (frame) and ``encoding_format`` (positioning). The
+    kind of a percentage area is left None for the caller to fill from the cortical
+    template. ``shape`` stays the
     total voxel size; ``per_device_shape`` is the per-device size (``dev_count`` multiplies X).
     """
     shape = _triplet(props.get("cortical_dimensions"))
@@ -782,15 +810,14 @@ def live_area_from_properties(
         "encoding_type": props.get("encoding_type"),
         "encoding_format": props.get("encoding_format"),
     }
-    cid = cortical_id or props.get("cortical_id")
-    decoded = decode_cortical_id_interpretation(cid) if isinstance(cid, str) else {}
-    if decoded.get("ok") and decoded.get("io_kind") in ("sensory", "motor_output"):
+    fields = io_area_fields(props)
+    if fields.get("io_kind") in ("sensory", "motor_output"):
         live.update(
-            io_kind=decoded["io_kind"],
-            kind=decoded["kind"],
-            signed=decoded["signed"],
-            decoded_frame=decoded["frame_change_handling"],
-            decoded_positioning=decoded["positioning"],
+            io_kind=fields["io_kind"],
+            kind=fields["kind"],
+            signed=fields["signed"],
+            decoded_frame=fields["frame_change_handling"],
+            decoded_positioning=fields["positioning"],
         )
     return live
 
@@ -841,6 +868,9 @@ def check_port_contract(
     ``latency_tolerance_bursts`` on the row is honoured if present, else the keyword argument,
     else exact (0). The tolerance used is reported with each check.
 
+    When both the row and ``live_area`` carry an ``area_id`` the two are compared as an
+    ``area_id`` check; the id is artifact-local, so it only applies to the block's own artifact.
+
     Returns ``{"port", "passed", "checks": [...]}``; ``passed`` is True when no check failed
     and at least one passed, False when any failed, None when everything was skipped.
     """
@@ -860,6 +890,9 @@ def check_port_contract(
             checks.append(_row(check, PASS if good else FAIL, expected, observed, tol))
 
     is_io = live_area.get("io_kind") in ("sensory", "motor_output")
+    row_id, live_id = port_row.get("area_id"), live_area.get("area_id")
+    if isinstance(row_id, str) and isinstance(live_id, str):
+        compare("area_id", row_id, live_id)
     compare("dir", port_row.get("dir"), live_area.get("dir"))
     if is_io:
         _io_checks(port_row, live_area, compare, checks)

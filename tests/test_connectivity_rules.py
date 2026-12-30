@@ -7,15 +7,15 @@ from feagi_mcp.connectivity_rules import (
     analyze_patterns,
     build_connectivity_proposal,
     compact_source_x_filter_patterns,
-    dest_kind_from_cortical_id,
+    dest_kind_from_area,
     motor_z_warnings_for_patterns,
     validate_morphology_parameters,
     validate_pattern_element,
 )
 
 # Live ungrouped-0 / ungrouped-1 PositionalServo ids.
-_OPSE_ABS = "b3BzZQEAAAA="
-_OPSE_INC = "b3BzZREBAAA="
+_OPSE_ABS = {"cortical_subtype": "opse", "subunit_id": 0}
+_OPSE_INC = {"cortical_subtype": "opse", "subunit_id": 1}
 
 
 class TestPatternTokens:
@@ -102,15 +102,15 @@ class TestCompactSourceXFilters:
 
 class TestMotorZ:
     def test_opse_absolute_detected(self):
-        assert dest_kind_from_cortical_id(_OPSE_ABS) == "positional_servo_absolute"
+        assert dest_kind_from_area(_OPSE_ABS) == "positional_servo_absolute"
 
-    def test_opse_incremental_detected_from_flag_subunit(self):
-        assert dest_kind_from_cortical_id(_OPSE_INC) == "positional_servo_incremental"
+    def test_opse_incremental_detected_from_subunit(self):
+        assert dest_kind_from_area(_OPSE_INC) == "positional_servo_incremental"
 
     def test_warns_not_rejects_high_z_on_absolute_servo(self):
         warnings = motor_z_warnings_for_patterns(
             [[[382, "*", "*"], ["?", "?", 17]]],
-            dest_kind_from_cortical_id(_OPSE_ABS),
+            dest_kind_from_area(_OPSE_ABS),
         )
         assert warnings
         assert "mean of all active z" in warnings[0]
@@ -118,7 +118,7 @@ class TestMotorZ:
     def test_allows_dest_z_zero_on_absolute_servo(self):
         warnings = motor_z_warnings_for_patterns(
             [[[382, "*", "*"], ["?", "?", 0]]],
-            dest_kind_from_cortical_id(_OPSE_ABS),
+            dest_kind_from_area(_OPSE_ABS),
         )
         assert warnings == []
 
@@ -127,7 +127,7 @@ class TestPropose:
     def test_sit_requires_channels_on_servo(self):
         out = build_connectivity_proposal(
             "sit motor",
-            dest_kind=dest_kind_from_cortical_id(_OPSE_ABS),
+            dest_kind=dest_kind_from_area(_OPSE_ABS),
         )
         assert out["error"]
         assert "source_x_channels" in out["error"]
@@ -137,7 +137,7 @@ class TestPropose:
     def test_sit_emits_one_pattern_per_channel_at_z0(self):
         out = build_connectivity_proposal(
             "sit motor",
-            dest_kind=dest_kind_from_cortical_id(_OPSE_ABS),
+            dest_kind=dest_kind_from_area(_OPSE_ABS),
             source_x_channels=[394, 382, 382],
         )
         assert out["error"] is None
@@ -149,7 +149,7 @@ class TestPropose:
     def test_sit_collapses_contiguous_channels_to_absolute_range(self):
         out = build_connectivity_proposal(
             "sit motor",
-            dest_kind=dest_kind_from_cortical_id(_OPSE_ABS),
+            dest_kind=dest_kind_from_area(_OPSE_ABS),
             source_x_channels=[1, 2, 3, 98],
         )
         assert out["error"] is None
@@ -161,7 +161,7 @@ class TestPropose:
     def test_offset_on_servo_is_rejected(self):
         out = build_connectivity_proposal(
             "z offset",
-            dest_kind=dest_kind_from_cortical_id(_OPSE_ABS),
+            dest_kind=dest_kind_from_area(_OPSE_ABS),
             z_offset=17,
         )
         assert out["error"]

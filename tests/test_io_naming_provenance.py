@@ -58,6 +58,17 @@ def test_summarize_motor_groups_is_one_row_not_per_channel():
     assert "device_grouping" not in row
 
 
+def test_a_unit_without_bundle_ids_is_grouped_by_its_name():
+    registration = _muscle_registration()
+    unit = registration["output_units_and_decoder_properties"]["PositionalServo"][0][0]
+    unit["friendly_name"] = "left_leg"
+    for channel in unit["device_grouping"]:
+        del channel["device_properties"]["bundle_id"]
+    groups = summarize_motor_groups_from_registrations(registration)
+    assert groups[0]["bundle_ids"] == ["left_leg"]
+    assert groups[0]["is_catch_all"] is False
+
+
 def test_split_registration_title_strips_subunit_suffix():
     parts = split_registration_title("ungrouped-1", 1)
     assert parts["group_title"] == "ungrouped"
@@ -89,8 +100,8 @@ def test_explain_payload_stays_compact_and_names_catch_all():
         ],
     )
     assert payload["name_parts"]["group_title"] == "ungrouped"
-    assert payload["id_layout"]["cortical_subunit_index"] == 1
-    assert payload["id_layout"]["frame_change_handling"] == "Incremental"
+    assert payload["area"]["subunit_id"] == 1
+    assert payload["area"]["encoding"] == "Incremental"
     assert "catch-all" in payload["naming_cause"]
     assert "sub-area 1" in payload["naming_cause"]
     assert "device_grouping" not in str(payload["matching_groups"])

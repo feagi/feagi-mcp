@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### Changed
+- **hold_stimulus** / **schedule_stimulus** / **renew_stimulus** / **cancel_stimulus**: the MCP server sends the stimuli itself, one `manual_stimulation` call per burst; FEAGI's `stimulus_schedule` endpoints are not used. Stimuli end when the server stops, the brain is paused or replaced, or an area is deleted or resized. A repeat needs `repeat_bursts`; holds have no maximum length; `cancel_stimulus()` with no argument cancels all. Replies give `triggers` and `calls_sent` instead of burst numbers, and `schedule_stimulus` no longer takes `detail`.
+- **check_live_state_drift**: no longer looks for leftover stimulus schedules.
+- **monitor_activity** / **monitor_activity_batch**: work with FEAGI 0.1.3 by reading its firing history (a voxel counts once per burst).
+- **download_genome**: FEAGI 0.1.3 sends the genome in its own file format, so the tool writes it to a `.genome` file (new `file_path` argument) and returns the path instead of JSON.
+- **snapshot_genome** / **restore_genome_snapshot** / **load_genome_from_file**: keep and load the genome file as FEAGI sends it. Older JSON `.genome` files still load.
+
+### Added
+- **scripts/check_sdk_pin.py**: compares the `feagi-core` pin with the Python SDK version, from the checkout next to this one or from PyPI (`--pypi`). The tests run the first, the PyPI publish workflow the second.
+
+### Changed
+- **Dependencies**: pin `feagi-core==3.0.0` (Python SDK 3; FEAGI `0.1.3`, Brain Visualizer `3.0.0b1`, `feagi-python-ffi==0.1.0`). `feagi-rust-py-libs` is no longer installed.
+- **get_genome_info**: reads the health check and the genome name; returns `loaded`, `status`, `genome_title`, `genome_name`, `cortical_area_count` and `simulation_timestep`.
+- **inspect_memory_neuron**: takes `cortical_id` and `number` (and `page`) instead of `neuron_id`.
+- **list_memory_neurons**: the `detail` argument is gone; a page holds at most 32 memories.
+- **create_io_area_for_unit**: the reply has different keys; read the new area's id from `cortical_id`.
+- **interpret_cortical_id**: a sensor or motor id is now read from the area, so it needs a running FEAGI.
+- **add_mujoco_scene_object**: new `pallet_standard` argument, which needs a simulator controller that has pallets.
+
+### Removed
+- **compute_io_cortical_id**: FEAGI chooses the id; use `create_io_area_for_unit` and read it from the reply.
+
+### Not working with FEAGI 0.1.3
+These need something FEAGI 0.1.3 does not serve:
+- Reading the downloaded genome: `get_connectivity`, `trace_signal_path`, and parts of `check_live_state_drift` and `validate_brain_region_hierarchy`.
+- Synapses and neurons: `list_area_synapses`, `list_area_neuron_states`, `inspect_neuron_state_at`, `get_neuron_state_by_id`, `get_voxel_neurons`, `explain_motor_channel`, `lint_motor_channels`, `diagnose_mapping_plasticity`, `watch_mapping_weights`, and the voxel check in `validate_magnitude_passthrough`.
+- Classifiers and memory: `create_classifier`, `update_classifier`, `inspect_classifier`, `decode_class_map`, `diagnose_memory_twin_mapping`, `delete_memory_neurons`.
+- Connectome files: `download_connectome`, `upload_connectome`.
+- Weight checks: `freeze_mapping_plasticity` still freezes, but returns `weights_preserved: null` because the weights can't be read.
+- Engine and diagnostics: `record_aligned_trace`, `step_burst_engine`, `get_fire_queue_detailed`, `get_fire_ledger_areas_window_config`, `get_runtime_metrics`, `get_log_tail`, `get_last_failed_mutation`, `get_agent_liveness`, `get_motor_snapshot_last`, `measure_audio_io_disparity`, and `compare_device_registration_store` without `save_as` or `compare_to`.
+
 ## [0.1.17] - 2026-12-11
 
 ### Added

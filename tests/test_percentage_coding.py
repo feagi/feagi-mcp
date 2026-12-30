@@ -91,14 +91,14 @@ def test_physical_range_is_validated_by_the_binding_and_linear() -> None:
 
 
 def test_old_or_missing_binding_is_a_clear_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from feagi_rust_py_libs import connector_core
+    from feagi_python_ffi import connector_core
 
     monkeypatch.delattr(connector_core, "target_to_z_bin")
-    with pytest.raises(ImportError, match=r"feagi_rust_py_libs >= 0\.0\.122.*target_to_z_bin"):
+    with pytest.raises(ImportError, match=r"feagi_python_ffi >= 0\.1\.0.*target_to_z_bin"):
         pc._load_connector_core()
 
 
 def test_unimportable_package_is_a_clear_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "feagi_rust_py_libs", None)
-    with pytest.raises(ImportError, match=r"feagi_rust_py_libs >= 0\.0\.122"):
+    monkeypatch.setitem(sys.modules, "feagi_python_ffi", None)
+    with pytest.raises(ImportError, match=r"feagi_python_ffi >= 0\.1\.0"):
         pc._load_connector_core()

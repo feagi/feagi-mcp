@@ -15,19 +15,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from feagi_mcp.cortical_id_decode import decode_cortical_id_interpretation
+from feagi_mcp.cortical_id_decode import io_area_fields
 from feagi_mcp.port_encoding import port_encoding_of, port_encoding_table
 
 # @cursor:ffi-safe - stable role vocabulary shared with feagi-evolutionary AreaRole.
 _ROLE_BY_IO_KIND = {"sensory": "sensory", "motor_output": "motor", "non_io": "internal"}
 
 
-def area_role(cortical_id: str) -> str:
-    """Role from cortical id byte 0: ``sensory``, ``motor``, ``internal`` or ``undecodable``."""
-    decoded = decode_cortical_id_interpretation(cortical_id)
-    if not decoded.get("ok"):
+def area_role(area: Any) -> str:
+    """Role from an area record: ``sensory``, ``motor``, ``internal`` or ``undecodable``."""
+    fields = io_area_fields(area)
+    if not fields["ok"]:
         return "undecodable"
-    return _ROLE_BY_IO_KIND[decoded["io_kind"]]
+    return _ROLE_BY_IO_KIND[fields["io_kind"]]
 
 
 def _string_list(entry: dict[str, Any], key: str) -> list[str]:
@@ -81,6 +81,7 @@ def summarize_region_circuit(
     names: dict[str, Any],
     region_id: str,
     include_child_regions: bool = True,
+    areas: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compact circuit view of one region; ``{"error": ...}`` for an unknown region."""
     rid = region_id.strip()
@@ -93,7 +94,8 @@ def summarize_region_circuit(
             "hint": "list region ids with get_brain_regions",
         }
     member_set = set(member_ids)
-    roles = {cid: area_role(cid) for cid in member_ids}
+    areas = areas or {}
+    roles = {cid: area_role(areas.get(cid)) for cid in member_ids}
 
     internal: list[list[str]] = []
     incoming: list[list[str]] = []

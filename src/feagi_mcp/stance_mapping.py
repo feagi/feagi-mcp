@@ -4,7 +4,7 @@ A PositionalServo absolute OPU channel decodes the *mean* of the active z voxels
 channel into one absolute target. This module turns "reference value + gain * source bin"
 into the dst z voxel that holds that target, using the caller's joint range for the unit
 conversion and the OPU's :class:`~feagi_mcp.percentage_coding.UnitCoding` (the registered
-unit bound to ``feagi_rust_py_libs``) for the bin rule. The rule itself is never computed here.
+unit bound to ``feagi_python_ffi``) for the bin rule. The rule itself is never computed here.
 """
 
 from __future__ import annotations

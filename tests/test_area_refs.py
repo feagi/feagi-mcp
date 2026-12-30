@@ -133,3 +133,14 @@ def test_client_map_detailed_filters_by_area() -> None:
         A: {B: [1]},
         B: {"c": [2]},
     }
+
+
+def test_url_safe_ids_with_dash_and_underscore_are_ids_not_names() -> None:
+    cid = base64.urlsafe_b64encode(b"\xfb\xff\xbf\x00\x10\x83\xfb\x01").decode()
+    assert "-" in cid and "_" in cid
+
+    async def no_names() -> dict[str, Any]:
+        raise AssertionError("an id needs no name lookup")
+
+    args = asyncio.run(resolve_area_arguments("monitor_activity", {"area_id": cid}, no_names))
+    assert args == {"area_id": cid}

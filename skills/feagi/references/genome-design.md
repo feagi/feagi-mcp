@@ -22,7 +22,7 @@ straight to "Build a circuit" (act with defaults).
    reads it, that is the first report.
 2. **Safety:** list what must never happen (a fall wired to Death, servo range, runaway or
    silent population, reward wireheading, memory pool full) and the hard-wired veto for each.
-3. **Facts:** embodiment, burst rate derived from the body, neuron and synapse budget.
+3. **Facts:** embodiment, neural step rate derived from the body, neuron and synapse budget.
 4. **Hub first:** search_brain_hub_genomes (on a staging build it includes public production genomes, labeled by catalog; pass that catalog to augment), show only a match worth acting on, prefer augment_genome_from_hub, record ancestry.
 5. **Blocks:** behaviors are Lego blocks for Brain Hub ("Decompose into modules"); one region per function, each with its own acceptance number and tool; a
    port contract row (shape, code, sign, latency, driver) per port.
@@ -62,8 +62,8 @@ genome needs the same steps.
   Death (the Trainer ends attempts, see [embodiment.md](embodiment.md)); servo ranges and slew;
   runaway or silent populations (homeostasis, see [memory-plasticity-homeostatic.md](memory-plasticity-homeostatic.md));
   reward wired only from hard-wired detectors; memory pools that can fill (`memory_neuron_cap`).
-- **Facts and budget.** Derive the burst rate from the body before sizing any burst-counted
-  setting ([embodiment-burst-measuring.md](embodiment-burst-measuring.md#choosing-the-burst-rate)), and record the derivation
+- **Facts and budget.** Derive the neural step rate from the body before sizing any burst-counted
+  setting ([embodiment-burst-measuring.md](embodiment-burst-measuring.md#choosing-the-neural-step-rate)), and record the derivation
   in a notebook note. Mark each fact `read` or `assumed` in the template's facts table.
 - **Read budget:** about six calls, plus one named read per fact the design depends on:
   `get_brain_regions()`, `list_io_areas_compact()`, `list_modulators()`,
@@ -161,7 +161,7 @@ meet only at named ports:
 | Learning or healing | Reward-gated gain tuning, homeostasis, optional | No |
 
 A new body needs a new adapter only. Document each block's ports (name, meaning, encoding, timing,
-assumed burst rate, dependencies) as in [hub-block-datasheet.md](hub-block-datasheet.md).
+assumed neural step rate, dependencies) as in [hub-block-datasheet.md](hub-block-datasheet.md).
 
 **Innate first.** Get a sensed, correct-sign reflex holding the body, proven by behavior, before any
 learning on top; treat learning as tuning around a working reflex (design rule, held on the bodies

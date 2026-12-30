@@ -13,7 +13,7 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 - `update_modulator()`: Update a modulator instance. Type changes are rejected while subscribers exist.
 - `rename_modulator()`: Rename a modulator and rewrite subscriber references.
 - `modulator_usage()`: List areas and mapping rules subscribed to a modulator.
-- `delete_modulator()`: Delete a modulator and its own driver; subscribers reject it unless forced. **Destructive.**
+- `delete_modulator()`: Delete a modulator and its own driver; refused while areas or mappings use it. **Destructive.**
 - `set_area_modulators()`: Replace the area-level modulator subscriptions (`neuro.*` kinds, and
 - `unsubscribe_area_modulator()`: Remove one neuromodulator subscription from a cortical area.
 - `set_mapping_modulators()`: Replace synaptic modulator subscriptions on the mapping from src to dst.
@@ -37,12 +37,12 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 - `stimulate_area()`: Stimulate a cortical area for testing.
 - `stimulate_area_batch()`: Stimulate many voxels in one cortical area in a single request.
 - `run_stimulus_protocol()`: Present a timed stimulus sequence and record per-burst firing in one call.
-- `hold_stimulus()`: Hold voxels of one area firing every burst for `duration_s` seconds; returns at once.
-- `get_stimulus_hold()`: State of a `hold_stimulus` hold, or of every hold this server started.
-- `schedule_stimulus()`: Force-fire voxels at exact burst offsets, inside the burst loop (no wall-clock jitter).
-- `cancel_stimulus()`: Cancel one schedule or hold by id, or every schedule and hold with a label.
-- `renew_stimulus()`: Make a bounded hold or schedule (by id, or all with a `label`) end `seconds` from now.
-- `get_stimulus_schedule()`: Active `schedule_stimulus` and `hold_stimulus` schedules: ids, bursts, label, next burst.
+- `hold_stimulus()`: Fire voxels of one area once per burst for `duration_s` seconds; returns at once.
+- `get_stimulus_hold()`: State of one hold, or of every hold of this server.
+- `schedule_stimulus()`: Fire voxels at burst offsets; returns at once.
+- `cancel_stimulus()`: Cancel one hold or schedule by id, all with a label, or, with no argument, all of them.
+- `renew_stimulus()`: Make a hold or repeating schedule end `seconds` from now.
+- `get_stimulus_schedule()`: Holds and schedules of this server: active in `schedules`, recent ones in `ended`.
 - `record_spikes()`: Burst-exact firing of up to 64 areas. Full runs go to `detail_path` past 20 KB.
 - `get_spike_recording()`: State of a background `record_spikes` recording. A finished result is that compact summary.
 - `analyze_run()`: Acceptance metrics from a spikes CSV, as compact JSON (never rows).
@@ -77,7 +77,7 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 - `get_agent_device_registrations()`: Get device registrations for an agent showing motor/sensor structure.
 - `list_agent_capabilities_all()`: Raw multi-agent capabilities payload (`/v1/agent/capabilities/all`).
 - `compare_device_registration_store()`: Compare device registrations: session vs descriptor store, or now vs a saved moment.
-- `get_agent_connection_endpoints()`: Get the live FEAGI agent connection endpoints (ZMQ/WebSocket) and burst rate.
+- `get_agent_connection_endpoints()`: Get the live FEAGI agent connection endpoints (ZMQ/WebSocket) and neural step rate.
 - `send_motor_command()`: Command one robot channel to a fraction or value via OPU stimulation (fence-checked).
 - `auto_polarity_probe()`: Empirically check what each OPU channel drives: sensor direction or actuator command.
 - `list_controller_bridges()`: List all active controller bridges (xARM, MuJoCo, ROS2, etc.) discovered on this machine.
@@ -95,7 +95,7 @@ Part 2 of 2. Other parts: [tool-index.md](tool-index.md).
 
 - `get_mujoco_scene_config()`: Read live MuJoCo settings (`section="fence"` for the compact fence status only).
 - `configure_mujoco_scene()`: Apply one MuJoCo settings action on the running controller.
-- `add_mujoco_scene_object()`: Add one primitive, conveyor or feeder to the running MuJoCo scene, keeping the others.
+- `add_mujoco_scene_object()`: Add a primitive, conveyor, pallet or feeder to the running MuJoCo scene, keeping the others.
 - `set_safety_boundary()`: Set the safety boundary (Cartesian box) for the experiment and robot.
 - `composer_list_simulator_packs()`: Query Composer public catalog of shared simulator asset packs (GCS-backed).
 - `composer_get_simulator_pack_versions()`: List semver versions indexed for `pack_id` on Composer.

@@ -1004,26 +1004,25 @@ wheels = [
 
 [[package]]
 name = "feagi-core"
-version = "2.6.29"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
-    { name = "feagi-rust-py-libs" },
+    { name = "feagi-python-ffi" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "pyserial" },
     { name = "requests" },
     { name = "toml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/10/1d0c7abc05dfb755ee5a0d80ccc8bb23e3cfe5a9dd3645b84154be08c374/feagi_core-2.6.29.tar.gz", hash = "sha256:2ea7685e284a70b3acbc711ac0321e0cb175b299608eb8cf61a98b5a34db0633", size = 40645763, upload-time = "2026-12-11T15:25:19.443Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/42/4c/c4bb1b7d476683f7435842788339806c0a3a9f3c5a7e12a4b9bff96b3a84/feagi_core-3.0.0.tar.gz", hash = "sha256:0d46f5c708e63912c2d7f2e72011ee162c63741e2a79f4d46d2a9ac882191358", size = 49957193, upload-time = "2026-12-29T04:20:18.653Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/a5/6e7ce2e19621cb07abbea5a53fc9bbc3329dd7b153c89faf0aee904344c5/feagi_core-2.6.29-py3-none-any.whl", hash = "sha256:fd4aab8ead30ba3cad991b997d9dbb974e9592d4f529e38a1ad64b8181ee8bb0", size = 40906290, upload-time = "2026-12-11T15:25:15.837Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/ae/c798934ddb215857ec6b36c7cc77fcb0a208be405bed9d5e77f0ba6d5553/feagi_core-3.0.0-py3-none-any.whl", hash = "sha256:5ead52c95d6a75732d7949eac04e6b146d911ade3f6750515b778c95499baf24", size = 50225262, upload-time = "2026-12-29T04:20:14.259Z" },
 ]
 
 [[package]]
 name = "feagi-mcp"
-version = "0.1.17"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "feagi-core" },
@@ -1047,7 +1046,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "feagi-core", specifier = "==2.6.29" },
+    { name = "feagi-core", specifier = "==3.0.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "mcp", specifier = ">=1.0.0,<2.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.4.1" },
@@ -1062,20 +1061,17 @@ requires-dist = [
 provides-extras = ["dev"]
 
 [[package]]
-name = "feagi-rust-py-libs"
-version = "0.0.134"
+name = "feagi-python-ffi"
+version = "0.1.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/af/f1/9c2dfcfa241416d76885dfa2fb24280aec9b8a4610b959d6639dfae6ff68/feagi_rust_py_libs-0.0.134.tar.gz", hash = "sha256:8f6407204e94d59f4f11bbb18e2cce55ce627f30b84d1768bd69bf2d86ce18e0", size = 162954, upload-time = "2026-12-11T14:19:48.34Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2e/87/6f81f699bf060cbafe2c0dc913c7f53f95b891135ebe22bd6f6a4346700a/feagi_python_ffi-0.1.0.tar.gz", hash = "sha256:9773eb24a16a2ecb85dfe6571f1619a4110678c4efb33c45a78341c68b1ce38c", size = 166180, upload-time = "2026-12-29T02:03:11.666Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c5/fc/75bc3c7d759e3988d927f9cc71cff932453bc53ee762939f462647e62ed8/feagi_rust_py_libs-0.0.134-cp38-abi3-macosx_10_12_x86_64.whl", hash = "sha256:251116659fd0c88d59cd141e3873d936a05a2a8746fcea8127a087d1eb002ab9", size = 7372558, upload-time = "2026-12-11T14:19:30.088Z" },
-    { url = "https://files.pythonhosted.org/packages/b5/cd/67d04b6231d01867b5798f9995db64bae26756cb856c316c66557c489412/feagi_rust_py_libs-0.0.134-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:34d4e0d12eec47ebbfcafd9416bbb2508681a218c2833fe5857a25fbb5390afc", size = 8613830, upload-time = "2026-12-11T14:19:31.94Z" },
-    { url = "https://files.pythonhosted.org/packages/4f/fd/08220bec592ee8a5ab6b99807c459d92c82225c5a00f45e70f1d5ddb9549/feagi_rust_py_libs-0.0.134-cp38-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:aff66c4b9a0decd2763be69c430598d74069dd55618fd4eac3f15946afa267de", size = 9414625, upload-time = "2026-12-11T14:19:33.954Z" },
-    { url = "https://files.pythonhosted.org/packages/7c/9a/96712c6d64a3aec5af2332048b65699ae0777397bdbfb5c3489d709b1d29/feagi_rust_py_libs-0.0.134-cp38-abi3-manylinux2014_i686.manylinux_2_17_i686.whl", hash = "sha256:976deb0d8b0a44f3b51cbfb74ed7c43a37e05fe95b1c5c2484c01a7220335b61", size = 10050143, upload-time = "2026-12-11T14:19:36.326Z" },
-    { url = "https://files.pythonhosted.org/packages/74/4c/972a76b462d6bf5797aae37595fd12343b580484a5ece50e67c05063f53a/feagi_rust_py_libs-0.0.134-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:f966d3bd5352590ecb782f17a285b3c3a827c88333fbd06a6cd11c4ce99546b8", size = 9759174, upload-time = "2026-12-11T14:19:38.585Z" },
-    { url = "https://files.pythonhosted.org/packages/05/bf/fc5ae946e4c49efc1ae2ad64e2c179704ce739240eaddb893f31e159c891/feagi_rust_py_libs-0.0.134-cp38-abi3-musllinux_1_2_i686.whl", hash = "sha256:0b7ab3863bb367d5bfaef374d9e3a98fb376cbd0b0f5530af3b33611d4617ff7", size = 16101428, upload-time = "2026-12-11T14:19:41.041Z" },
-    { url = "https://files.pythonhosted.org/packages/fa/04/5cc5f476625c1c6b4863f70ed9f7c635439d8f1e92a698303ac7d3df350b/feagi_rust_py_libs-0.0.134-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:030f5ea370816c26021cbe3e140714217a4dc7eb872ce310e8eb5cae0011406b", size = 16457583, upload-time = "2026-12-11T14:19:43.248Z" },
-    { url = "https://files.pythonhosted.org/packages/57/f7/eb81951034bc0e616fe5eee25d2ecc4e5b3eb94f29e97a95ad44cfeb6eb9/feagi_rust_py_libs-0.0.134-cp38-abi3-win32.whl", hash = "sha256:35768d9180638ef08e05f0985fa6bfc87c4a9fe97958338a6d050c7ee5503b8e", size = 7416721, upload-time = "2026-12-11T14:19:45.209Z" },
-    { url = "https://files.pythonhosted.org/packages/48/7e/65eee4c1b1230c70cda5769e63833117454f4b8e8eb8377f51eff0f2b003/feagi_rust_py_libs-0.0.134-cp38-abi3-win_amd64.whl", hash = "sha256:28739f12dd3ee7edfb639a817a0cb73b1b359ead2addebb792bd7d4019aa2857", size = 8305849, upload-time = "2026-12-11T14:19:46.768Z" },
+    { url = "https://files.pythonhosted.org/packages/16/33/227a10093b709a9b41cf0c4b5bf8e94ede0c0670162d0fe0b866c1d0b6fd/feagi_python_ffi-0.1.0-cp38-abi3-macosx_10_12_x86_64.whl", hash = "sha256:6af345cdf1865b995e7f1d7faf6674a97d70522869e9ab5696afe6a5ebb5ebf2", size = 13954071, upload-time = "2026-12-29T00:40:06.689Z" },
+    { url = "https://files.pythonhosted.org/packages/59/e3/75a963ea97cea82d593b15e1e079b7f7d225b59ebc95965542af2b94406c/feagi_python_ffi-0.1.0-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:c5d2f307e486bd8524a841b151a6438e30e8c92e8b98684673f77c082778eead", size = 13433803, upload-time = "2026-12-29T00:40:09.14Z" },
+    { url = "https://files.pythonhosted.org/packages/05/a8/ef896fa5a4592e56f762d0dc6a8567d2312af32dab3a0cf85805256ca938/feagi_python_ffi-0.1.0-cp38-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:7274894a3137657f7f431598c78576487dfda87f9c2149035ae476b371ceed19", size = 15417676, upload-time = "2026-12-29T00:40:11.023Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/4d/38ee399fc67099055a9ff3686203e4b4798718ee1147f222e03a93212dcc/feagi_python_ffi-0.1.0-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ea9d0fdbc3c8e107ec1d1de4c4cd13de3bd8d19ef9a4798e45b1416251b40092", size = 14792584, upload-time = "2026-12-29T00:40:13.078Z" },
+    { url = "https://files.pythonhosted.org/packages/95/67/013ae44e9b435a700c7deda97b1f4281e09202a52eb12f0526752a87c93a/feagi_python_ffi-0.1.0-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b8b7966530955bc6590431c8af1d6525cf8a81d754f74e23707b92b7cf77afc8", size = 22383581, upload-time = "2026-12-29T02:03:07.127Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/38/110676cb311e57fb3a710a487f2a50a0a19fea031473a0fd54ff77475fdb/feagi_python_ffi-0.1.0-cp38-abi3-win_amd64.whl", hash = "sha256:594afa449d31be39ea3838c954235b153b3399b4a0832533fad5d3b6bc76ad51", size = 13101983, upload-time = "2026-12-29T02:03:09.852Z" },
 ]
 
 [[package]]
@@ -2662,15 +2658,6 @@ wheels = [
 [package.optional-dependencies]
 crypto = [
     { name = "cryptography" },
-]
-
-[[package]]
-name = "pyserial"
-version = "3.5"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/1e/7d/ae3f0a63f41e4d2f6cb66a5b57197850f919f59e558159a4dd3a818f5082/pyserial-3.5.tar.gz", hash = "sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb", size = 159125, upload-time = "2020-11-23T03:59:15.045Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/bc/587a445451b253b285629263eb51c2d8e9bcea4fc97826266d186f96f558/pyserial-3.5-py2.py3-none-any.whl", hash = "sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0", size = 90585, upload-time = "2020-11-23T03:59:13.41Z" },
 ]
 
 [[package]]

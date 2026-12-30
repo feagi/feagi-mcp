@@ -80,6 +80,9 @@ jobs:
           grep "^version = " pyproject.toml
           grep "^__version__ = " src/feagi_mcp/__init__.py
 
+      - name: Check the feagi-core pin against PyPI
+        run: python scripts/check_sdk_pin.py --pypi
+
       - name: Install build tools
         run: |
           python -m pip install --upgrade pip

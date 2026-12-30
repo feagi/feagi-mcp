@@ -2,8 +2,6 @@
 
 from typing import Any
 
-from feagi_mcp.cortical_id_decode import decode_cortical_id_interpretation
-
 CORTICAL_TYPE_METADATA = {
     "opse": {
         "category": "motor_control",
@@ -125,39 +123,16 @@ CORTICAL_TYPE_METADATA = {
 }
 
 
-def get_area_type_from_id(cortical_id: str) -> str:
-    """Extract the area type prefix from a cortical ID.
+def get_semantic_info(subtype: Any) -> dict[str, Any]:
+    """Semantic information about a cortical area from its ``cortical_subtype``.
 
     Args:
-        cortical_id: Encoded cortical ID (e.g., "b21vdAUAAAA=")
-
-    Returns:
-        Area type prefix (e.g., "omot", "isvi")
-    """
-    try:
-        import base64
-
-        decoded = base64.b64decode(cortical_id).decode("utf-8", errors="ignore")
-        for area_type in CORTICAL_TYPE_METADATA:
-            if decoded.startswith(area_type):
-                return area_type
-        return "unknown"
-    except Exception:
-        return "unknown"
-
-
-def get_semantic_info(cortical_id: str) -> dict[str, Any]:
-    """Get semantic information about a cortical area from its ID.
-
-    Args:
-        cortical_id: Encoded cortical ID
+        subtype: ``cortical_subtype`` of the area record (e.g. ``omot``, ``isvi``)
 
     Returns:
         Dictionary with semantic information including type, purpose, capabilities
     """
-    area_type = get_area_type_from_id(cortical_id)
-
-    if area_type == "unknown":
+    if not isinstance(subtype, str) or subtype not in CORTICAL_TYPE_METADATA:
         return {
             "area_type": "unknown",
             "category": "unknown",
@@ -168,44 +143,26 @@ def get_semantic_info(cortical_id: str) -> dict[str, Any]:
             "typical_use": "No metadata available",
         }
 
-    metadata = CORTICAL_TYPE_METADATA[area_type].copy()
-    metadata["area_type"] = area_type
+    metadata = CORTICAL_TYPE_METADATA[subtype].copy()
+    metadata["area_type"] = subtype
     return metadata
 
 
-def enrich_area_list(areas: list[str]) -> list[dict[str, Any]]:
-    """Enrich a list of cortical area IDs with semantic metadata.
+def enrich_area_list(areas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Semantic metadata for each area record, with its cortical id.
 
     Args:
-        areas: List of encoded cortical IDs
+        areas: Area records from FEAGI
 
     Returns:
         List of dictionaries with ID and semantic information
     """
     enriched = []
-    for area_id in areas:
-        info = get_semantic_info(area_id)
-        info["id"] = area_id
+    for area in areas:
+        info = get_semantic_info(area.get("cortical_subtype"))
+        info["id"] = area.get("cortical_id")
         enriched.append(info)
     return enriched
-
-
-def enrich_area_with_name(area_id: str, area_name: str, device_count: int = 0) -> dict[str, Any]:
-    """Enrich a cortical area with its name, device count, and semantic metadata.
-
-    Args:
-        area_id: Encoded cortical ID
-        area_name: Human-readable area name
-        device_count: Number of connected devices
-
-    Returns:
-        Dictionary with complete area information
-    """
-    info = get_semantic_info(area_id)
-    info["id"] = area_id
-    info["name"] = area_name
-    info["device_count"] = device_count
-    return info
 
 
 # Spoken names that do not appear in IPU titles such as ``iimg Unit 0``.
@@ -236,7 +193,7 @@ def area_title_matches_search(name: str, needle: str) -> bool:
 
 
 def area_record_matches_name_search(area: dict[str, Any], needle: str) -> bool:
-    """Match a catalog row by title, subtype, or decoded 4-char cortical id."""
+    """Match a catalog row by title or subtype."""
     text = needle.strip()
     if not text:
         return True
@@ -250,13 +207,4 @@ def area_record_matches_name_search(area: dict[str, Any], needle: str) -> bool:
             return True
 
     subtype = str(area.get("cortical_subtype") or "").strip().lower()
-    if subtype and subtype in tokens:
-        return True
-
-    cortical_id = str(area.get("cortical_id") or "").strip()
-    if cortical_id:
-        decoded = decode_cortical_id_interpretation(cortical_id)
-        subtype_4 = str(decoded.get("subtype_4char") or "").strip().lower()
-        if subtype_4 and subtype_4 in tokens:
-            return True
-    return False
+    return bool(subtype and subtype in tokens)

@@ -235,8 +235,8 @@ with open("my_brain.genome") as f:
 
 ### download_genome
 **Category:** Genome Management  
-**Purpose:** Retrieve complete genome configuration  
-**Signature:** `() -> dict`
+**Purpose:** Save the genome to a `.genome` file  
+**Signature:** `(file_path: str | None = None) -> dict`
 
 **When to use:**
 - Inspect current architecture
@@ -246,8 +246,9 @@ with open("my_brain.genome") as f:
 
 **Example:**
 ```python
-genome = await download_genome()
-# Returns complete genome: blueprint, morphologies, regions, etc.
+result = await download_genome()
+# {"file_path": "...", "bytes": ...}; load it again with load_genome_from_file.
+# FEAGI's own file format can't be read here.
 ```
 
 **Status:** Fully functional
@@ -288,7 +289,7 @@ result = await validate_genome(genome_json_str)
 **Example:**
 ```python
 info = await get_genome_info()
-# Returns genome_name, version, status
+# Returns loaded, status, genome_title, genome_name, cortical_area_count, simulation_timestep
 ```
 
 **Status:** Fully functional

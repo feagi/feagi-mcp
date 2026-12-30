@@ -413,20 +413,16 @@ Get metadata about the currently loaded genome.
 
 ### download_genome()
 
-Download the complete genome configuration.
+Save the running genome to a `.genome` file. FEAGI's own file format can't be read here; a
+FEAGI that sends JSON gets the genome back inline instead.
 
-**Parameters:** None
+**Parameters:** `file_path` (optional), where to write the file.
 
 **Returns:**
 ```python
 {
-    "genome_title": str,
-    "version": str,
-    "blueprint": dict,  # All cortical areas and connections
-    "neuron_morphologies": dict,  # Synapse patterns
-    "brain_regions": dict,  # Hierarchical grouping
-    "physiology": dict,  # Global parameters
-    "stats": dict,  # Counts and metrics
+    "file_path": str,
+    "bytes": int,
     "error": str,
 }
 ```

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,7 +21,6 @@ from feagi_mcp.bv_operations import list_operation_summaries
 from feagi_mcp.composer_datasheet import ComposerDatasheetClient
 from feagi_mcp.composer_simulator_packs import ComposerSimulatorPacksClient
 from feagi_mcp.config import load_config
-from feagi_mcp.cortical_id_decode import decode_cortical_id_interpretation
 from feagi_mcp.datasheet import check_port_contract as _check_port_contract
 from feagi_mcp.datasheet import live_area_from_properties
 from feagi_mcp.experiment_status import (
@@ -37,10 +37,10 @@ from feagi_mcp.feagi_client import (
 )
 from feagi_mcp.genome_artifact import (
     decode_genome_artifact,
+    is_binary_genome,
     is_genome_artifact_file_name,
 )
 from feagi_mcp.genome_tools import read_genome_file
-from feagi_mcp.io_cortical_id_encode import encode_io_cortical_id
 from feagi_mcp.live_state_drift import gather_live_state_drift
 from feagi_mcp.memory_diagnostics import (
     CODE_CREATION_FAILED,
@@ -926,8 +926,8 @@ async def run_stimulus_protocol(
     """Present a timed stimulus sequence and record per-burst firing in one call.
 
     Posts are burst-gated (one per new burst counter value) and firing is read from the
-    Fire Ledger, so a step's length counts bursts and no burst is skipped at a high FEAGI
-    refresh rate.
+    Fire Ledger, so a step's length counts bursts and no burst is skipped at a high neural
+    step rate.
 
     The default reply is a summary per step and per area (fire counts, not voxels).
     Pass ``compact=False`` for per-burst rows. When that reply would exceed the size
@@ -994,54 +994,40 @@ async def hold_stimulus(
     label: str | None = None,
     start_delay_s: float = 0.0,
 ) -> dict[str, Any]:
-    """Hold voxels of one area firing every burst for ``duration_s`` seconds; returns at once.
+    """Fire voxels of one area once per burst for ``duration_s`` seconds; returns at once.
 
-    Starts one stimulus schedule inside FEAGI's burst loop (first burst delayed by
-    ``start_delay_s``, then every burst for ``duration_s``, both converted to whole bursts at the
-    current burst interval). FEAGI fires every burst of the window and ends the hold itself, so
-    nothing waits in this call and no burst is skipped. Returns ``hold_id`` (the schedule id, an
-    integer), ``start_burst``, ``end_burst`` (the inclusive burst window), ``bursts``,
-    ``start_delay_bursts`` and ``label``. Record or trace beside it with ``record_spikes`` over
-    that window; read the hold with ``get_stimulus_hold(hold_id)``.
-    With no ``start_delay_s`` the hold starts on the next burst. If FEAGI's receipt starts the
-    hold earlier than the delay allows, the schedule is cancelled and the call returns an error.
-
-    Stop it with ``cancel_stimulus(schedule_id=hold_id)`` or, for holds sharing a ``label``,
-    ``cancel_stimulus(label=...)``; extend it with ``renew_stimulus(seconds, schedule_id=...)``
-    or ``renew_stimulus(seconds, label=...)``. If FEAGI's reply does not echo the requested end
-    and label (an older FEAGI), the schedule is cancelled and the call returns an error.
+    This server sends one call per burst, at most ``triggers`` calls; FEAGI stores nothing.
+    Not every call is sure to fire, and nothing is sent twice. Read what fired with
+    ``record_spikes``. The hold also ends when the brain is paused or replaced, the area is
+    deleted or resized, FEAGI stops answering, or this server stops or stands still.
+    On a motor area it can keep the body moving until it ends, also after your reply.
+    Ending a stimulus doesn't always stop a wheel or joint. Pausing the
+    brain ends its control, but the body's controller has to stop the body.
 
     Args:
         area: Area id or name
-        voxels: ``[[x, y, z], ...]`` to force-fire every burst
-        duration_s: Hold length in seconds (0 < d <= 600; renew to extend)
-        potential: Membrane potential the forced neurons fire with (finite, > 0). Default None =
-            the server's own (100). It is a probe that bypasses threshold and refractory; a
-            neuron that already fired naturally in that burst keeps its own potential. Mechanisms
-            that read firing potential (MP-driven PSP, graded modulator drivers) see this value;
-            outputs that read strength clamp or scale it themselves. If FEAGI does not apply it
-            (older version) the call returns an error; ``applied_potential`` is returned when
-            reported. One value for every burst of the hold.
+        voxels: ``[[x, y, z], ...]`` to force-fire
+        duration_s: Length in seconds (> 0, no maximum)
+        potential: Membrane potential of the forced neurons (> 0; default 100)
         label: Optional group name (<= 64 characters) for ``cancel_stimulus`` and
-            ``renew_stimulus``; several holds may share one label. Stored by FEAGI.
-        start_delay_s: Seconds to wait before the first burst (>= 0, default 0); use it to
-            start a hold at a trace-relative time
+            ``renew_stimulus``
+        start_delay_s: Seconds to wait before the first call (>= 0)
     """
     return await feagi.hold_stimulus(area, voxels, duration_s, potential, label, start_delay_s)
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_stimulus_hold(hold_id: int | None = None) -> dict[str, Any]:
-    """State of a ``hold_stimulus`` hold, or of every hold this server started.
+    """State of one hold, or of every hold of this server.
 
-    ``state`` is ``active`` (FEAGI lists the schedule; ``next_burst`` is reported),
-    ``finished`` (its window has passed) or ``ended_early`` (no longer listed before its end:
-    cancelled, or FEAGI cleared its schedules on a genome load or engine stop). Read-only: use
-    ``cancel_stimulus`` and ``renew_stimulus`` to change a hold.
+    Gives ``areas``, ``triggers_left``, ``calls_sent`` (sent, not confirmed fired) and, once it
+    has ended, why (``ended``). ``state`` is ``active``, ``finished`` or ``ended_early``.
+    ``deadline``: time ran out before every call was sent. ``feagi_lost``: FEAGI stopped
+    answering. ``owner_silent``: this server stopped responding. ``stood_still``: the server or
+    computer stood still.
 
     Args:
-        hold_id: Id returned by ``hold_stimulus`` (the schedule id); omit to list the holds
-            this server started
+        hold_id: Id returned by ``hold_stimulus``; omit to list all holds
     """
     return await feagi.get_stimulus_hold(hold_id)
 
@@ -1054,69 +1040,34 @@ async def schedule_stimulus(
     steps_file: str | None = None,
     label: str | None = None,
     repeat_bursts: int | None = None,
-    detail: bool = False,
 ) -> dict[str, Any]:
-    """Force-fire voxels at exact burst offsets, inside the burst loop (no wall-clock jitter).
+    """Fire voxels at burst offsets; returns at once.
 
     ``entries`` is ``[{"burst_offset": 0, "stimuli": [{"area_id": <id or name>,
-    "coordinates": [[x, y, z], ...]}]}]``. Offset 0 is the next burst; FEAGI turns offsets into
-    absolute burst numbers when it accepts the request, fires all areas of one entry on the
-    same burst, and fires an entry that is already late on the next burst. Returns
-    ``schedule_id``, the burst range ``start_burst`` and ``end_burst``, ``repeat_until_burst``
-    and ``label`` (``end_burst`` is null for a repeating schedule without ``repeat_bursts``),
-    plus counts ``entries``, ``scheduled``, ``verified`` and ``mismatched``. The per-entry
-    ``applied_potentials`` list is not included; the first mismatches are. Stop a schedule
-    with ``cancel_stimulus``; list active ones with ``get_stimulus_schedule``. Pass the reply's
-    ``start_burst`` as ``record_spikes`` ``start_at_burst`` to record the trial from its first
-    burst.
-    An entry fires once, at its ``burst_offset``; FEAGI's request has no per-entry duration, so a
-    ``bursts`` key is rejected. To hold a pattern for N bursts, list one entry per burst
-    (offsets k..k+N-1; put them in ``steps_file`` to cost no tokens) or use ``hold_stimulus``.
-    To hold an area on for N bursts, use one entry at offset 0 with ``repeat_period_bursts=1``
-    and ``repeat_bursts=N`` (what ``hold_stimulus`` does); without ``repeat_bursts`` it runs
-    until cancelled.
+    "coordinates": [[x, y, z], ...]}]}]``. This server sends one call per burst by its own
+    timer, so offsets are not exact bursts of the brain and not every call is sure to fire.
+    An entry is sent once; to hold a pattern for N bursts use ``hold_stimulus``, or
+    ``repeat_period_bursts=1`` with ``repeat_bursts=N``. A schedule ends early in the same
+    cases as a hold. On a motor area it can keep the body moving until it ends, also after your
+    reply. Ending a stimulus doesn't always stop a wheel or joint. Pausing the
+    brain ends its control, but the body's controller has to stop the body.
 
     Args:
         entries: Burst-offset entries (each needs a non-empty ``stimuli`` list)
-        steps_file: Path to a JSON file holding the same list as ``entries`` (for long
-            schedules, such as replaying recorded values, so they cost no tokens). Pass
-            ``entries`` or ``steps_file``, not both. Errors name the problem: missing file,
-            invalid JSON, not a list, empty list, or an item that is not an object.
-        repeat_period_bursts: Optional. Replay the entries at ``offset + k * period`` until
-            cancelled or until the repeat end; must be greater than the largest ``burst_offset``
-        potential: Membrane potential the forced neurons fire with (finite, > 0). Default None =
-            the server's own (100). It is a probe that bypasses threshold and refractory; a
-            neuron that already fired naturally in that burst keeps its own potential. Mechanisms
-            that read firing potential (MP-driven PSP, graded modulator drivers) see this value;
-            outputs that read strength clamp or scale it themselves. If FEAGI does not apply it
-            (older version) the call returns an error; ``applied_potential`` is returned when
-            reported.
-            Call-level default for every entry; an entry may carry its own ``potential`` (same
-            rules) that overrides it, so two entries at one ``burst_offset`` can differ (one value
-            per entry, none per voxel). FEAGI echoes ``applied_potential`` (the first entry) and,
-            when that server supports it, ``applied_potentials`` (one value per entry, same order).
-            When the list is present every entry that requested a potential is checked against
-            it; without the list only the first entry is. The reply does not include the list.
-            It reports ``entries``, ``scheduled``, ``verified`` and ``mismatched``, the burst
-            range (``start_burst``, ``end_burst``), and the first mismatches
-            (``MAX_POTENTIAL_MISMATCHES_LISTED`` in ``stimulus_hold``). A mismatch still
-            cancels the schedule.
-        detail: Default false. When true, write the per-entry applied potentials and every
-            mismatch to a JSON file and return ``detail_path`` (same pattern as
-            ``run_stimulus_protocol``). The reply stays the summary either way. No file is
-            written unless this is true.
-        label: Optional group name (<= 64 characters), stored by FEAGI with the schedule.
-            ``cancel_stimulus(label=...)`` and ``renew_stimulus(..., label=...)`` act on every
-            schedule with it.
-        repeat_bursts: Optional, needs ``repeat_period_bursts``. End the repeat after this many
-            bursts counted from the first entry's burst (FEAGI enforces the end). If FEAGI does
-            not echo it (older version) the schedule is cancelled and the call returns an error.
+        steps_file: Path to a JSON file holding the same list (costs no tokens). Pass
+            ``entries`` or ``steps_file``, not both.
+        repeat_period_bursts: Replay the entries every this many bursts; greater than the
+            largest ``burst_offset``. Needs ``repeat_bursts``.
+        potential: Membrane potential of the forced neurons (> 0; default 100); an entry's own
+            ``potential`` overrides it
+        label: Optional group name (<= 64 characters)
+        repeat_bursts: Length of the repeat in bursts, counted from the first entry
     """
     resolved, err = resolve_steps(entries, steps_file, "entries")
     if err or resolved is None:
         return {"success": False, "error": err}
     return await feagi.schedule_stimulus(
-        resolved, repeat_period_bursts, potential, label, repeat_bursts, detail
+        resolved, repeat_period_bursts, potential, label, repeat_bursts
     )
 
 
@@ -1124,16 +1075,13 @@ async def schedule_stimulus(
 async def cancel_stimulus(
     schedule_id: int | None = None, label: str | None = None
 ) -> dict[str, Any]:
-    """Cancel one schedule or hold by id, or every schedule and hold with a label.
+    """Cancel one hold or schedule by id, all with a label, or, with no argument, all of them.
 
-    Give exactly one argument. ``schedule_id`` (a ``schedule_stimulus`` schedule id or a
-    ``hold_stimulus`` ``hold_id``) cancels the entries that have not fired yet; it answers 404
-    once the schedule has finished. ``label`` cancels every active schedule and hold started
-    with that label and returns ``cancelled`` (the ids; an empty list when none had the label).
-    FEAGI stores labels, so they survive a restart of this server.
+    Only this server's stimuli. Ending a stimulus doesn't always stop a wheel or joint. Pausing the
+    brain ends its control, but the body's controller has to stop the body.
 
     Args:
-        schedule_id: Id returned by ``schedule_stimulus`` or ``hold_stimulus``
+        schedule_id: ``hold_id`` or ``schedule_id``
         label: Group name given to ``hold_stimulus`` / ``schedule_stimulus``
     """
     return await feagi.cancel_stimulus(schedule_id, label)
@@ -1143,18 +1091,14 @@ async def cancel_stimulus(
 async def renew_stimulus(
     seconds: float, schedule_id: int | None = None, label: str | None = None
 ) -> dict[str, Any]:
-    """Make a bounded hold or schedule (by id, or all with a ``label``) end ``seconds`` from now.
+    """Make a hold or repeating schedule end ``seconds`` from now.
 
-    Use it to keep holds alive without restarting them. ``seconds`` becomes whole bursts at the
-    current burst interval and FEAGI moves each repeat end to the current burst plus that. The
-    reply lists one result per matching schedule: ``renewed`` with the new ``repeat_until_burst``
-    or an ``error`` (for example a schedule with no repeat end, which runs until cancelled and
-    has nothing to extend). An id or label that matches no active schedule is an error (404).
-    Give exactly one of ``schedule_id`` or ``label``.
+    The new length replaces what was left; it is not added to it. An ended stimulus can't be
+    renewed. Give exactly one of ``schedule_id`` or ``label``.
 
     Args:
-        seconds: New remaining length from now, in (0, 600]
-        schedule_id: ``hold_id`` or ``schedule_id`` of one schedule
+        seconds: New length from now (> 0, no maximum)
+        schedule_id: ``hold_id`` or ``schedule_id``
         label: Group name given to ``hold_stimulus`` / ``schedule_stimulus``
     """
     return await feagi.renew_stimulus(seconds, schedule_id, label)
@@ -1162,11 +1106,10 @@ async def renew_stimulus(
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_stimulus_schedule() -> dict[str, Any]:
-    """Active ``schedule_stimulus`` and ``hold_stimulus`` schedules: ids, bursts, label, next burst.
+    """Holds and schedules of this server: active in ``schedules``, recent ones in ``ended``.
 
-    A repeating schedule has ``repeat: {period_bursts}``; ``end_burst`` and
-    ``repeat_until_burst`` are null unless it has a repeat end, and it stays listed until
-    ``cancel_stimulus`` or its end.
+    Each gives ``label``, ``areas``, ``triggers_left``, ``calls_sent`` (sent, not confirmed
+    fired) and why it ended.
     """
     return await feagi.get_stimulus_schedule()
 
@@ -1227,8 +1170,7 @@ async def record_spikes(
             (default False)
         modal_summary: Add the per-area modal firing pattern summary (default False)
         start_at_burst: Absolute burst number of the first burst to record (default: the burst
-            after the call). Pass a ``schedule_stimulus`` receipt's ``start_burst`` to cover a
-            scheduled trial from its first burst. The window is ``start_at_burst`` to
+            after the call). The window is ``start_at_burst`` to
             ``start_at_burst + bursts - 1``. A future start waits for it; a start at or before
             the current burst is read from the Fire Ledger and **refused with an error** when
             that burst is older than the ledger window, too far back to read, or was never
@@ -1551,13 +1493,15 @@ async def list_morphologies() -> dict[str, Any]:
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_genome_info() -> dict[str, Any]:
-    """Get metadata about the currently loaded genome.
+    """Report whether FEAGI has a brain loaded, and its name.
 
-    Returns genome name, version, statistics (neuron count, area count, etc.),
-    and basic health information.
+    Returns loaded, status ("loaded" / "not_loaded"), genome_title (null when none),
+    genome_name (same as genome_title, kept for compatibility), cortical_area_count
+    and simulation_timestep (seconds; null when no brain is loaded). If FEAGI cannot
+    answer, status is "unknown" with the HTTP status.
 
     Returns:
-        Genome metadata and statistics
+        Small dict with the fields above
     """
     result = await feagi.get_genome_info()
     return result
@@ -1577,19 +1521,47 @@ async def get_version_info() -> dict[str, Any]:
     return result
 
 
-@mcp.tool(annotations=READ_ONLY)
-async def download_genome() -> dict[str, Any]:
+@mcp.tool()
+async def download_genome(file_path: str | None = None) -> dict[str, Any]:
     """Download the complete genome configuration.
 
-    Retrieves the full genome JSON including all cortical areas, connections,
-    morphologies, brain regions, and physiology. Use this to inspect the current
-    architecture in detail or as a baseline for modifications.
+    FEAGI sends the genome as a file in its own format, which can't be read here: the
+    file is written to disk and only its path is returned. Load it again with
+    ``load_genome_from_file``. To inspect the architecture, use the cortical area,
+    mapping and region tools. An older FEAGI that sends JSON gets it back inline.
+
+    Args:
+        file_path: Where to write the ``.genome`` file; an existing file is not
+            overwritten. Default: a new file in the ``genomes`` folder next to the
+            snapshots folder.
 
     Returns:
-        Complete genome JSON structure
+        ``file_path`` and ``bytes`` of the written file, or the genome JSON.
     """
-    result = await feagi.download_genome()
-    return result
+    if file_path and not is_genome_artifact_file_name(file_path):
+        return {"error": "Genome files must use the .genome extension"}
+    result = await feagi.download_genome_file()
+    if "error" in result:
+        return result
+    artifact: bytes = result["artifact"]
+    if not is_binary_genome(artifact) and not file_path:
+        try:
+            return decode_genome_artifact(artifact)
+        except ValueError as e:
+            return {"error": "invalid_genome", "message": str(e)}
+    path = Path(
+        file_path
+        or snapshot_manager.directory.parent / "genomes" / f"genome-{time.time_ns()}.genome"
+    ).expanduser()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as fp:
+            fp.write(artifact)
+    except FileExistsError:
+        return {"error": "file_exists", "message": f"{path} already exists"}
+    except OSError as e:
+        return {"error": "save_failed", "message": str(e)}
+    return {"file_path": str(path.resolve()), "bytes": len(artifact)}
 
 
 @mcp.tool()
@@ -1607,8 +1579,42 @@ async def upload_connectome(file_path: str) -> dict[str, Any]:
     """Upload a saved ``.connectome`` file (POST /v1/connectome/upload).
 
     ``file_path`` is the full path returned by ``download_connectome``.
+
+    FEAGI answers only when the whole import is done (80-135 s for a 3M-synapse brain), so
+    the request can time out client-side while the import still runs. Then the tool polls
+    health (up to ``genome_upload_confirm_timeout_seconds``) and reports ``success`` only
+    when ``genome_num`` (or ``feagi_session``) changed and the brain is ready
+    (``brain_readiness``: areas loaded and neural engine running). The result then carries
+    ``upload_timed_out``, ``confirmed_by_post_check``, ``post_check`` and, when not
+    confirmed, an ``error``. A brain whose engine was stopped before the upload reads as
+    not ready.
     """
-    return await feagi.upload_connectome(file_path)
+    before: dict[str, Any] = {}
+    try:
+        pre = await feagi.health_check()
+        before = {"genome_num": pre.get("genome_num"), "feagi_session": pre.get("feagi_session")}
+    except Exception:  # noqa: BLE001 - pre-read is best effort
+        before = {}
+
+    upload_result = await feagi.upload_connectome(file_path)
+    success = bool(upload_result.get("success", "error" not in upload_result))
+    result: dict[str, Any] = {"success": success, **upload_result}
+    result["success"] = success
+    if upload_result.get("client_timeout") is True:
+        confirmed, post_check = await _confirm_genome_after_timeout(before)
+        result["success"] = confirmed
+        result["upload_timed_out"] = True
+        result["confirmed_by_post_check"] = confirmed
+        result["post_check"] = post_check
+        if confirmed:
+            result.pop("error", None)
+        else:
+            result["error"] = (
+                "upload_request_timed_out_and_connectome_not_confirmed: FEAGI did not report a "
+                "ready brain (genome loaded, neural engine running) within "
+                f"{config.genome_upload_confirm_timeout_seconds:g} s"
+            )
+    return result
 
 
 @mcp.tool()
@@ -1691,7 +1697,7 @@ async def load_barebones_genome() -> dict[str, Any]:
 async def load_genome_from_file(path: str) -> dict[str, Any]:
     """Load a `.genome` artifact into the live FEAGI.
 
-    Reads the genome JSON file *inside the MCP server process* and uploads it to FEAGI,
+    Reads the genome file *inside the MCP server process* and uploads it to FEAGI,
     replacing the current genome. Prefer this over ``upload_genome`` whenever the genome
     lives on disk: only the file path crosses the model boundary, not the (often very large)
     genome JSON, which avoids excessive token use.
@@ -1706,6 +1712,10 @@ async def load_genome_from_file(path: str) -> dict[str, Any]:
     Returns:
         A compact status object: ``success``, the resolved ``path``, a derived
         ``genome_title`` / ``cortical_area_count`` summary, and the FEAGI ``upload_result``.
+        If the upload request times out client-side, FEAGI keeps building, so the tool polls
+        health (up to ``genome_upload_confirm_timeout_seconds``) and reports ``success`` only
+        when the brain is ready; ``upload_timed_out`` and ``post_check`` (including
+        ``burst_engine_running``) are then included. It never restarts the engine.
         On a local read/parse failure, ``success`` is ``false`` with an explicit ``error`` code
         (``file_not_found`` / ``not_a_file`` / ``invalid_json`` / ``io_error``); the genome is
         not uploaded.
@@ -1733,8 +1743,10 @@ async def load_genome_from_file(path: str) -> dict[str, Any]:
             "message": str(e),
         }
 
+    # FEAGI's own format goes to FEAGI as it is; its title and areas can't be read here.
+    binary = is_binary_genome(artifact)
     try:
-        genome_data = decode_genome_artifact(artifact)
+        genome_data = {} if binary else decode_genome_artifact(artifact)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         return {
             "success": False,
@@ -1750,20 +1762,102 @@ async def load_genome_from_file(path: str) -> dict[str, Any]:
             "message": str(e),
         }
 
-    upload_result = await feagi.upload_genome(genome_data)
+    before: dict[str, Any] = {}
+    try:
+        pre = await feagi.health_check()
+        before = {"genome_num": pre.get("genome_num"), "feagi_session": pre.get("feagi_session")}
+    except Exception:  # noqa: BLE001 - pre-read is best effort
+        before = {}
+
+    upload_result = await (
+        feagi.upload_genome_file(artifact) if binary else feagi.upload_genome(genome_data)
+    )
+
+    confirmed_after_timeout: bool | None = None
+    post_check: dict[str, Any] | None = None
+    if upload_result.get("client_timeout") is True:
+        # The client gave up, but FEAGI may still be building. Confirm from health.
+        confirmed_after_timeout, post_check = await _confirm_genome_after_timeout(before)
 
     # Derive a small summary so the caller gets confirmation without echoing the full genome.
     blueprint = genome_data.get("blueprint")
-    cortical_area_count = len(blueprint) if isinstance(blueprint, dict) else None
+    cortical_area_count = (
+        upload_result.get("cortical_area_count")
+        if binary
+        else len(blueprint)
+        if isinstance(blueprint, dict)
+        else None
+    )
     success = bool(upload_result.get("success", "error" not in upload_result))
-
-    return {
+    result: dict[str, Any] = {
         "success": success,
         "path": str(genome_path),
         "genome_title": genome_data.get("genome_title"),
         "cortical_area_count": cortical_area_count,
         "upload_result": upload_result,
     }
+    if confirmed_after_timeout is not None:
+        result["success"] = confirmed_after_timeout
+        result["upload_timed_out"] = True
+        result["confirmed_by_post_check"] = confirmed_after_timeout
+        result["post_check"] = post_check
+        if not confirmed_after_timeout:
+            result["error"] = (
+                "upload_request_timed_out_and_genome_not_confirmed: FEAGI did not report a "
+                "ready brain (genome loaded, neural engine running) within "
+                f"{config.genome_upload_confirm_timeout_seconds:g} s"
+            )
+    return result
+
+
+async def _confirm_genome_after_timeout(before: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Poll FEAGI health after an upload request timed out; never restarts the engine.
+
+    Ready means ``brain_readiness`` is true (FEAGI sets it only with areas loaded and the
+    neural engine running) and ``cortical_area_count`` > 0 and ``genome_validity`` is not
+    false. A stopped engine therefore reads as not ready, and ``burst_engine`` shows it.
+    When the pre-upload ``genome_num`` is known, it must also have changed (or
+    ``feagi_session`` differ); otherwise the change is reported as unverifiable.
+    """
+    deadline = time.monotonic() + config.genome_upload_confirm_timeout_seconds
+    last: dict[str, Any] = {}
+    polls = 0
+    before_num = before.get("genome_num")
+    before_session = before.get("feagi_session")
+    verifiable = before_num is not None
+    while True:
+        polls += 1
+        health = await feagi.health_check()
+        last = {
+            "polls": polls,
+            "status": health.get("status"),
+            "brain_readiness": health.get("brain_readiness"),
+            "burst_engine_running": health.get("burst_engine"),
+            "cortical_area_count": health.get("cortical_area_count"),
+            "genome_validity": health.get("genome_validity"),
+            "genome_num_before": before_num,
+            "genome_num_after": health.get("genome_num"),
+            "genome_change_verified": verifiable,
+        }
+        if not verifiable:
+            last["note"] = "genome change could not be verified (no prior genome_num)"
+        changed = (
+            not verifiable
+            or health.get("genome_num") != before_num
+            or (before_session is not None and health.get("feagi_session") != before_session)
+        )
+        count = health.get("cortical_area_count")
+        if (
+            health.get("brain_readiness") is True
+            and isinstance(count, int)
+            and count > 0
+            and health.get("genome_validity") is not False
+            and changed
+        ):
+            return True, last
+        if time.monotonic() >= deadline:
+            return False, last
+        await asyncio.sleep(config.genome_upload_confirm_interval_seconds)
 
 
 @mcp.tool()
@@ -1907,9 +2001,10 @@ async def modulator_usage(modulator_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def delete_modulator(modulator_id: str, force: bool = False) -> dict[str, Any]:
-    """Delete a modulator and its own driver; subscribers reject it unless forced.
+    """Delete a modulator and its own driver; refused while areas or mappings use it.
 
-    An adopted driver area stays."""
+    ``force=True`` first takes it off every user (``modulator_usage`` lists them), then
+    deletes. An adopted driver area stays."""
     return await feagi.delete_modulator(modulator_id, force)
 
 
@@ -2244,7 +2339,7 @@ async def get_fire_queue_detailed() -> dict[str, Any]:
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_agent_connection_endpoints() -> dict[str, Any]:
-    """Get the live FEAGI agent connection endpoints (ZMQ/WebSocket) and burst rate.
+    """Get the live FEAGI agent connection endpoints (ZMQ/WebSocket) and neural step rate.
 
     Resolves where agents/connectors actually connect — registration, sensory, motor,
     and visualization endpoints — straight from FEAGI's ``/v1/network/connection_info``,
@@ -2256,7 +2351,7 @@ async def get_agent_connection_endpoints() -> dict[str, Any]:
     ``remote_runtime.registration_endpoint`` to ``FEAGI_TRAINER_LIVE_REGISTRATION_ENDPOINT``
     and ``remote_runtime.burst_frequency_hz`` to ``FEAGI_TRAINER_LIVE_BURST_HZ``. FEAGI
     returns the per-capability sensory/motor data endpoints during registration, so only
-    the registration endpoint and burst rate are required to start.
+    the registration endpoint and neural step rate are required to start.
 
     Returns:
         ``connection_info`` (raw payload: ``zmq``/``websocket`` hosts, ports, endpoints,
@@ -2314,7 +2409,7 @@ async def get_runtime_metrics(measure_s: float = 0.0) -> dict[str, Any]:
     bursts (a period measurement, not a duration).
 
     Args:
-        measure_s: Seconds to measure the achieved burst rate (default 0 = skip)
+        measure_s: Seconds to measure the achieved neural step rate (default 0 = skip)
 
     Returns:
         Runtime metrics including neuron_count, cortical_area_count, burst_count, frequency
@@ -2465,8 +2560,8 @@ async def get_motor_group_summary(agent_id: str | None = None) -> dict[str, Any]
 async def explain_cortical_area_naming(cortical_id: str) -> dict[str, Any]:
     """Explain why a live cortical area has its title (compact, no registration dump).
 
-    Combines connectome inspect, local cortical-id decode (subunit in flag bits 4-7),
-    and motor-group summary. Use for names like ``ungrouped-1``:
+    Combines the area record and the motor-group
+    summary. Use for names like ``ungrouped-1``:
     the stem is the embodiment bundle name, the suffix is the PositionalServo
     sub-area (0 absolute, 1 incremental, 2 speed).
 
@@ -2561,9 +2656,9 @@ async def list_io_areas_compact(
 ) -> dict[str, Any]:
     """Compact IPU/OPU inventory: subtype, dimensions, ``dev_count``, mismatch flag.
 
-    One FEAGI list fetch. Subtype is decoded locally from the 8-byte cortical ID
-    (``ipro``, ``imis``, ``isvi``, ``opse``, ...) so you do not need
-    ``interpret_cortical_id`` per area. ``dimension_dev_count_mismatch`` is true
+    One FEAGI list fetch. Subtype, unit and subunit come from the area records
+    (``ipro``, ``imis``, ``isvi``, ``opse``, ...), so no per-area call
+    is needed. ``dimension_dev_count_mismatch`` is true
     when voxel width is not ``per_device_x * dev_count`` (combined encoder IPUs
     that auto-created as a 1-voxel cube).
 
@@ -2654,8 +2749,8 @@ async def create_cortical_area(
             policy).
         cortical_type: "OPU", "IPU", "CUSTOM", or "MEMORY". MEMORY sends
             ``sub_group_id: MEMORY`` on the custom-area endpoint. FEAGI uses that
-            field to assign a memory id (byte 0 ``m``). A custom id is returned
-            as ``memory_area_not_created``; delete that area before retrying.
+            field to make a memory area. If the new area's record does not say
+            MEMORY, ``memory_area_not_created`` is returned; delete that area before retrying.
         dimensions: [width, height, depth] in voxels (for CUSTOM/MEMORY only)
         position: [x, y, z] 3D coordinates
         neurons_per_voxel: Number of neurons per voxel (default: 1)
@@ -2685,7 +2780,7 @@ async def create_cortical_area(
         FEAGI auto-places IPU/OPU areas, so ``position`` is frequently overridden. The result
         carries a ``placement`` block reporting the requested vs actual coordinates and a
         ``relocated`` flag. For IPU/OPU areas whose canonical wire id must match a sensorimotor
-        coder binding, prefer ``create_io_area_for_unit`` which derives the id for you.
+        coder binding, prefer ``create_io_area_for_unit``, which returns that area's id.
 
     Returns:
         Created area info with cortical_id plus a ``placement`` summary.
@@ -2708,46 +2803,6 @@ async def create_cortical_area(
     return result
 
 
-@mcp.tool(annotations=READ_ONLY)
-async def compute_io_cortical_id(
-    subtype: str,
-    variant: str = "percentage",
-    framing: str = "absolute",
-    positioning: str = "linear",
-    unit_index: int = 0,
-    subunit_index: int = 0,
-) -> dict[str, Any]:
-    """Derive the canonical 8-byte IPU/OPU cortical id for a sensorimotor unit (no live call).
-
-    Mirrors the Rust ``feagi-sensorimotor`` id derivation so a caller (e.g. a Trainer binding
-    profile, or before ``create_cortical_area``) gets the exact base64 wire id and configuration
-    flag a count/percentage IO unit resolves to — without probing a live brain or reverse-
-    engineering bytes. This is the inverse of ``decode_cortical_id``.
-
-    Args:
-        subtype: 4-char ``cortical_subtype`` (e.g. ``icnt`` count input, ``ocnt`` count output);
-            first char selects input (``i``) vs output (``o``).
-        variant: Configuration variant (default ``percentage``; also ``boolean``,
-            ``percentage_2d/3d/4d``, ``signed_percentage*``, ``cartesian_plane``, ``misc``).
-        framing: ``absolute`` or ``incremental``.
-        positioning: ``linear`` or ``fractional`` (percentage-family variants only).
-        unit_index: Device / group instance index (bytes 6-7 little-endian u16).
-        subunit_index: Sub-area index within the unit (flag bits 4-7, 0-15).
-
-    Returns:
-        ``{"ok": True, "cortical_id": <base64>, "config_flag": <int>, ...}`` or
-        ``{"ok": False, "error": ...}``.
-    """
-    return encode_io_cortical_id(
-        subtype=subtype,
-        variant=variant,
-        framing=framing,
-        positioning=positioning,
-        unit_index=unit_index,
-        subunit_index=subunit_index,
-    )
-
-
 @mcp.tool()
 async def create_io_area_for_unit(
     name: str,
@@ -2763,14 +2818,12 @@ async def create_io_area_for_unit(
     position: list[int] | None = None,
     height: int = 1,
 ) -> dict[str, Any]:
-    """Create the IPU/OPU area a sensorimotor unit binds to, with its canonical id derived.
+    """Create the IPU/OPU area a sensorimotor unit binds to and return its id.
 
-    One call that (1) computes the canonical wire id + configuration flag for the unit (the
-    same derivation the Rust register functions use), (2) creates the matching IPU/OPU area,
-    and (3) verifies the server-assigned id equals the computed one. Use this to provision the
-    exact area a coder (e.g. a Trainer population encoder / class decoder, or a robot device)
-    will publish to / read from, instead of hand-picking ``cortical_id`` +
-    ``data_type_configs_by_subunit`` for ``create_cortical_area``.
+    FEAGI chooses the id, so read it from ``cortical_id`` in the reply. Use this to provision
+    the area a coder (e.g. a Trainer population encoder / class decoder, or a robot device)
+    will publish to / read from, instead of hand-building ``data_type_configs_by_subunit``
+    for ``create_cortical_area``.
 
     Args:
         name: Human-readable area name (BV / genome label).
@@ -2783,8 +2836,8 @@ async def create_io_area_for_unit(
         variant: IO configuration variant (default ``percentage`` for the count family).
         framing: ``absolute`` or ``incremental``.
         positioning: ``linear`` or ``fractional``.
-        unit_index: Device / group instance index (bytes 6-7 little-endian u16).
-        subunit_index: Sub-area index within the unit (flag bits 4-7, 0-15).
+        unit_index: Device / group instance index.
+        subunit_index: Sub-area index within the unit.
         device_count: Number of devices for the area.
         position: Optional ``[x, y, z]`` request (FEAGI may auto-place; see ``placement``).
         height: Per-device y-extent (default 1). Planar units such as ``iimg``
@@ -2792,8 +2845,8 @@ async def create_io_area_for_unit(
             ``depth`` the colour channels (28x28x3 -> channels=28, height=28, depth=3).
 
     Returns:
-        ``{"computed_cortical_id", "assigned_cortical_id", "verified", "config_flag",
-        "create_result"}`` on success, or ``{"error": ...}``.
+        ``{"cortical_id", "cortical_type", "config_flag", "create_result"}``
+        on success, or ``{"error": ...}``.
     """
     return await feagi.create_io_area_for_unit(
         name=name,
@@ -3158,6 +3211,9 @@ async def update_cortical_mapping(
 ) -> dict[str, Any]:
     """Create or update connections between two cortical areas.
 
+    This call REPLACES the whole rule list for this source -> destination pair. To add a rule
+    and keep the existing ones, use ``apply_connectivity_rule`` (it appends by default).
+
     For plastic rules, optional fields include ``max_weight`` (cap on positive weight
     commits) and ``plasticity_eta`` (scales ``w += eta * R * e``). LTP/LTD
     multipliers are ``i8`` in the runtime. ``one_sided_firing`` (``"decrement"`` or
@@ -3168,7 +3224,7 @@ async def update_cortical_mapping(
         src_area: Source cortical area ID
         dst_area: Destination cortical area ID
         mapping_rules: Connection rules with morphology_id, postSynapticCurrent_multiplier
-            (may be fractional), etc.
+            (may be fractional), etc. ``morphology_scalar`` must be [1, 1, 1].
 
     Returns:
         Update result with synapse count and success status
@@ -3799,17 +3855,18 @@ async def save_genome_to_filesystem(
 
 @mcp.tool(annotations=READ_ONLY)
 async def interpret_cortical_id(cortical_id: str) -> dict[str, Any]:
-    """Decode an 8-byte FEAGI cortical ID without calling FEAGI (pure client-side).
+    """Kind, unit, subunit and coding of an area, read from its FEAGI record.
 
-    Returns hex bytes, ``cortical_subunit_index`` (flag bits 4-7 of bytes 4-5),
-    ``cortical_unit_index`` (little-endian u16 in bytes 6-7), ``frame_change_handling``,
-    ``mapping_hints`` for BV ``unit_id`` / ROS ``deviceGroupId`` / Python motor XYZP grouping,
-    and notes. Accepts standard base64 wire IDs or legacy 8-character latin-1 keys.
+    A sensor or motor id says nothing by itself, so this reads the area. Returns
+    ``io_kind`` (``sensory`` / ``motor_output`` / ``non_io``) and, for IO areas, the
+    subtype, ``cortical_unit_index``, ``cortical_subunit_index``, ``kind``, ``signed``,
+    ``frame_change_handling``, ``positioning`` and ``mapping_hints`` for BV ``unit_id`` /
+    ROS ``deviceGroupId`` / Python motor XYZP grouping.
 
-    Natural language: \"decode cortical id\", \"what unit index is this id\", \"device group
-    for base64 cortical area\".
+    Natural language: \"what unit index is this area\", \"device group for base64 cortical
+    area\".
     """
-    return decode_cortical_id_interpretation(cortical_id)
+    return await feagi.read_io_area_fields(cortical_id)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -3819,14 +3876,10 @@ async def inspect_cortical_area(cortical_id: str) -> dict[str, Any]:
     Natural language: full BV inspector dump. Prefer ``get_area_parameters`` when you
     only need dimensions, neuron params, synapse counts, and mapping destinations.
 
-    The response always includes ``cortical_id_interpretation`` (see ``interpret_cortical_id``)
-    so agents can align ``deviceGroupId`` / BV unit index with bytes 6-7 without manual base64 work.
+    For an IPU/OPU, ``unit_id``, ``subunit_id`` and ``cortical_subtype`` in the record give
+    the device group, the unit's sub-area and the unit type.
     """
-    result = await feagi.fetch_cortical_area_properties(cortical_id)
-    interpretation = decode_cortical_id_interpretation(cortical_id)
-    if isinstance(result, dict):
-        return {**result, "cortical_id_interpretation": interpretation}
-    return {"cortical_id_interpretation": interpretation, "raw": result}
+    return await feagi.fetch_cortical_area_properties(cortical_id)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -4337,29 +4390,22 @@ async def get_neuron_state_by_id(neuron_id: str) -> dict[str, Any]:
 async def list_memory_neurons(
     cortical_id: str,
     page: int = 0,
-    page_size: int = 50,
-    detail: bool = False,
+    page_size: int = 32,
 ) -> dict[str, Any]:
-    """List runtime memory neurons in one memory cortical area.
+    """List the memories of one memory cortical area.
 
-    Returns paginated neuron IDs, short-term and long-term counts, lifecycle
-    parameters, upstream pattern-cache size, and synapse counts from
-    ``GET /v1/cortical_area/memory``. For a memory area with ``memory.capture`` it also
-    returns ``episode_neuron_count``, ``recording`` (the area is inside a recording session)
-    and the blocked-replay counts ``replay_blocked_by_lockout`` / ``replay_blocked_by_recording``
-    (a tonic capture driver keeps the second rising: the twin stays silent while it records).
+    Returns one page of ``memories`` (the most recently recalled or formed first), each with
+    ``number`` (its name in the area, never reused), ``is_long_term``, ``times_recalled``,
+    ``bursts_since_last_recall``, ``bursts_since_formed`` and ``bursts_left``; plus
+    ``total_memory_neuron_ids``, ``has_more``, short-term and long-term counts, lifecycle
+    parameters and synapse counts, from ``GET /v1/cortical_area/memory``.
 
     Args:
         cortical_id: Base64 cortical ID of a memory area.
         page: Zero-based result page.
-        page_size: Number of neuron IDs to return (1..50).
-        detail: When true, also return ``memory_neuron_details`` for the page: per neuron
-            ``creation_burst``, ``last_activation_burst``, ``activation_count``,
-            ``lifespan`` (remaining bursts), ``is_long_term``, ``kind`` (``state`` or ``episode``)
-            and ``episode_members`` (an episode neuron's ordered member ids; empty for a state).
-            Off by default.
+        page_size: Memories on a page (1..32).
     """
-    return await feagi.list_memory_neurons(cortical_id, page, page_size, detail)
+    return await feagi.list_memory_neurons(cortical_id, page, page_size)
 
 
 @mcp.tool()
@@ -4383,23 +4429,20 @@ async def delete_memory_neurons(area: str, neuron_ids: list[int]) -> dict[str, A
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def inspect_memory_neuron(neuron_id: int) -> dict[str, Any]:
-    """Inspect one memory neuron's lifecycle, identity, and realized synapses.
+async def inspect_memory_neuron(cortical_id: str, number: int, page: int = 0) -> dict[str, Any]:
+    """Inspect one memory of a memory area.
 
-    Calls ``GET /v1/connectome/memory_neuron`` and returns the pattern hash,
-    short/long-term state, lifespan, activation history, cortical identity,
-    and complete incoming/outgoing synapse details with weights.
-
-    ``kind`` is ``state`` or ``episode`` (an episode neuron of ``memory.capture``);
-    ``episode_members`` holds an episode neuron's ordered member ids (empty for a state).
-
-    Each synapse also carries ``edge_flags`` (raw byte), ``edge_flag_names`` (decoded, e.g.
-    ``associative_memory``) and ``modulation_group`` (0 = unmodulated).
+    Calls ``GET /v1/connectome/memory_neuron`` and returns ``memory`` (the same fields as in
+    ``list_memory_neurons``), ``learned_from`` (the source areas, with a page of the neurons
+    kept for each), and ``outgoing`` / ``incoming`` learned connections per area
+    (``link_count`` and a page of ``links`` with weights, the strongest first).
 
     Args:
-        neuron_id: Runtime memory-neuron ID returned by ``list_memory_neurons``.
+        cortical_id: Base64 cortical ID of the memory area.
+        number: The memory's ``number`` from ``list_memory_neurons``.
+        page: Zero-based page of each source's neurons and each area's links.
     """
-    return await feagi.inspect_memory_neuron(neuron_id)
+    return await feagi.inspect_memory_neuron(cortical_id, number, page)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -4569,13 +4612,13 @@ async def snapshot_genome(
         clean_label = validate_label(label)
     except ValueError as e:
         return {"error": str(e)}
-    genome = await feagi.download_genome()
-    if isinstance(genome, dict) and "error" in genome:
-        return {"error": "download_failed", "details": genome}
+    download = await feagi.download_genome_file()
+    if "error" in download:
+        return {"error": "download_failed", "details": download}
     try:
         info = snapshot_manager.save(
             clean_label,
-            genome,
+            download["artifact"],
             description=description,
             overwrite=overwrite,
         )
@@ -4610,7 +4653,11 @@ async def restore_genome_snapshot(label: str) -> dict[str, Any]:
         return {"error": "snapshot_not_found", "message": str(e)}
     except (OSError, ValueError, json.JSONDecodeError) as e:
         return {"error": "load_failed", "message": str(e)}
-    upload = await feagi.upload_genome(genome)
+    upload = await (
+        feagi.upload_genome_file(genome)
+        if isinstance(genome, bytes)
+        else feagi.upload_genome(genome)
+    )
     return {
         "snapshot": info.to_dict(),
         "upload": upload,
@@ -4743,7 +4790,7 @@ async def build_stance_relative_mapping(
     ``src_axis`` of ``src_fixed``) commands ``reference + gain * (i - src_center)`` joint
     units, bins within ``deadband`` of the center map to nothing, and the offset is clamped
     to ``max_offset``. Joint units become dst z bins using the joint range, ``dst_depth``
-    and the destination OPU's registered coding: FEAGI's own coder (``feagi_rust_py_libs``)
+    and the destination OPU's registered coding: FEAGI's own coder (``feagi_python_ffi``)
     bound to the unit the agent's device registration states, so a connected controller is
     needed. ``dst_depth`` is optional and must equal the area's z depth. Check any bin with
     ``convert_io_value``.
@@ -4828,6 +4875,8 @@ async def build_reflex_mapping(
     the mean of active z, so it mixes with other commands on the channel) and returns
     ``warnings``. For stance-relative offsets see ``build_stance_relative_mapping``.
 
+    FEAGI accepts only ``morphology_scalar`` [1, 1, 1]; a refusal is returned as ``error``.
+
     By default the new mapping is appended; pass ``replace_existing=True`` to
     wipe existing rules first.
 
@@ -4904,9 +4953,10 @@ async def auto_polarity_probe(
     ``readout="actuators"``: the motor channel check. ``columns`` is ``"all"`` (every channel of
     the output area; also the default here) or a list. For each channel it reads the MuJoCo
     controller's per-actuator command (``measure`` with ``actuators: true``), force-fires that
-    one channel at ``intensity_z`` for exactly ``bursts`` bursts (a FEAGI-side stimulus
-    schedule, as ``hold_stimulus``), waits ``settle_ms``, reads again, and records which
-    actuator's command rose most. The expected actuator is the channel's ``actuator_name`` (else
+    one channel at ``intensity_z`` with at least ``bursts`` calls, one per burst,
+    for at least 0.3 s, waits ``settle_ms``, reads again, and records which
+    actuator's command rose most. Every checked channel can move the body:
+    keep clear. The expected actuator is the channel's ``actuator_name`` (else
     ``channel_name`` / ``friendly_name``) in the registered unit that owns the area, read
     server-side and never returned. The reply is compact: ``ok_count``, ``mismatches`` (top
     responder is not the expected actuator, capped at ``max_listed``), ``dead_channels`` (no
@@ -5122,7 +5172,7 @@ async def convert_io_value(
     """Convert one I/O channel's z bin, fraction or physical value into the others (read-only).
 
     Pass exactly one of ``bin``, ``fraction`` (0..1) or ``value``. The bin rule is FEAGI's own
-    coder (``feagi_rust_py_libs``) bound to the unit the agent's device registration states
+    coder (``feagi_python_ffi``) bound to the unit the agent's device registration states
     for the area, for OPU and IPU areas and every percentage variant it supports; this is the
     same rule ``build_stance_relative_mapping`` and ``send_motor_command`` use. The physical
     ``value`` comes only from the channel's registered ``physical_range``; without one the
@@ -5243,7 +5293,7 @@ async def send_motor_command(
 
     This is a high-level convenience tool that:
     1. Looks up the channel's OPU area and index from the agent's device registrations.
-    2. Binds the registered unit to FEAGI's coder (``feagi_rust_py_libs``) to get the z bin
+    2. Binds the registered unit to FEAGI's coder (``feagi_python_ffi``) to get the z bin
        that decodes to the target.
     3. Fires that voxel (``[channel x per-channel width, 0, z]``) via ``stimulate_area_batch``.
 
@@ -5563,11 +5613,9 @@ async def check_live_state_drift(controller_id: str = "mujoco") -> dict[str, Any
     controller restart. Compares: cortical area dimensions (live connectome vs
     genome blueprint), burst frequency vs the genome's ``simulation_timestep``,
     the controller descriptor's ``agent_id`` vs the registered agents, and each
-    IPU's width vs the columns present in the last sensor snapshot, and any active
-    stimulus schedule (a repeating hold left by a crashed run keeps firing; the
-    restore is ``cancel_stimulus()``), and ``feed_stalled`` (a sensory agent still
-    registered whose IPU areas carried no data across two snapshot reads 2 s apart). Every finding
-    names the subject, both values and the ``update_cortical_area()`` /
+    IPU's width vs the columns present in the last sensor snapshot, and ``feed_stalled`` (a sensory
+    agent still registered whose IPU areas carried no data across two snapshot reads 2 s apart).
+    Every finding names the subject, both values and the ``update_cortical_area()`` /
     ``set_burst_engine_frequency()`` call that restores the live value (or says
     that a controller restart is needed). An empty ``findings`` list means nothing
     drifted among the checked items.
@@ -5790,6 +5838,7 @@ async def configure_mujoco_scene(
       ``interval_s``, ``pool_size`` and the pooled object's ``shape``, ``size_mm``,
       ``mass_g``, ``rgba``, ``friction``. Both pass through unchanged; the controller
       validates them. Task-environment experiments refuse scene items.
+      A pallet (``shape: "pallet"``) has ``pallet_standard`` (``EU``/``US``), no ``size_mm``.
       ``mass_g`` is weight in grams for dynamic objects.
       ``friction`` is optional ``[sliding, torsional, rolling]``.
       ``quat`` is optional world orientation ``[w, x, y, z]`` (omitted = identity).
@@ -5847,8 +5896,9 @@ async def add_mujoco_scene_object(
     speed_mm_s: float | None = None,
     interval_s: float | None = None,
     pool_size: int | None = None,
+    pallet_standard: str | None = None,
 ) -> dict[str, Any]:
-    """Add one primitive, conveyor or feeder to the running MuJoCo scene, keeping the others.
+    """Add a primitive, conveyor, pallet or feeder to the running MuJoCo scene, keeping the others.
 
     ``position_mm`` is ``[x, y, z]`` in millimeters. ``shape`` is ``sphere``,
     ``box``, ``capsule``, or ``bin``. ``size_mm`` is ``[radius]`` for a sphere,
@@ -5874,6 +5924,8 @@ async def add_mujoco_scene_object(
     ``shape`` (sphere, box, capsule; default box), ``size_mm`` (default ``[25, 25, 25]``),
     ``mass_g`` (default 50), ``rgba``, ``friction``. The pool is used up, then releasing stops.
     Task-environment experiments refuse scene items.
+    ``shape="pallet"``: ``pallet_standard`` ``EU``/``US``, no ``size_mm``; ``position_mm`` is the
+    box centre (on floor: z 72 EU, 60.45 US); ``dynamic`` default false, ``mass_g`` optional.
     """
     try:
         scene_object = scene_object_payload(
@@ -5894,6 +5946,7 @@ async def add_mujoco_scene_object(
             speed_mm_s=speed_mm_s,
             interval_s=interval_s,
             pool_size=pool_size,
+            pallet_standard=pallet_standard,
         )
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
@@ -5993,8 +6046,8 @@ async def check_port_contract(
 
     Reads the area (``get_area_parameters``) and compares shape, drive scalars (threshold,
     psp, leak, refractory, accumulate), code and bins (``live_bins`` must be at least
-    ``min_bins_that_pass``). For a live IPU or OPU it compares kind and signed (decoded from
-    the cortical id), frame and positioning (live ``encoding_type`` / ``encoding_format``), X/Y
+    ``min_bins_that_pass``). For a live IPU or OPU it compares kind and signed (from the area
+    record), frame and positioning (live ``encoding_type`` / ``encoding_format``), X/Y
     per device (``dev_count`` multiplies X) and Z depth against the port's ``fits``; the result
     adds advisory text on conversions (nothing is wired). A null datasheet value is
     ``skipped: datasheet states no value``; with ``latency_probe`` it also checks that the
@@ -6012,7 +6065,8 @@ async def check_port_contract(
     states ``positive`` as free text, so check it with ``auto_polarity_probe`` and compare by hand.
 
     Args:
-        port: One port row from ``get_block_datasheet`` (``datasheet.ports[i]``).
+        port: One port row from ``get_block_datasheet`` (``datasheet.ports[i]``). Its
+            ``area_id`` is artifact-local (an id inside the published block), not your area's id.
         area_id: Cortical id of YOUR area that plays this port.
         live_code: Code your area uses (binary, thermometer, one-hot, value plane, rate).
         live_bins: Number of value bins you drive or read on this port.
@@ -6030,7 +6084,8 @@ async def check_port_contract(
     props = await feagi.get_area_parameters(area_id)
     if not isinstance(props, dict) or props.get("error"):
         return {"error": "area_unavailable", "area_id": area_id, "detail": props}
-    live = live_area_from_properties(props, area_id)
+    live = live_area_from_properties(props)
+    await feagi.fill_percentage_kind(live, props)
     if live_code is not None:
         live["code"] = live_code
     if live_bins is not None:

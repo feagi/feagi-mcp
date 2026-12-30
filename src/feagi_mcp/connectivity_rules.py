@@ -13,8 +13,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from feagi_mcp.cortical_id_decode import decode_cortical_id_interpretation
-
 # Reject exact-coordinate dumps once this many pairs collapse to one compact form.
 ENUMERATED_PATTERN_REJECT_THRESHOLD = 8
 
@@ -152,17 +150,11 @@ def normalize_intent_tokens(intent: str) -> set[str]:
     return {tok for tok in re.split(r"[^a-z0-9+\-]+", intent.lower()) if tok}
 
 
-def dest_kind_from_cortical_id(cortical_id: str | None) -> str:
-    """Classify a destination area from its 8-byte cortical id (local, no HTTP)."""
-    if not cortical_id or not str(cortical_id).strip():
+def dest_kind_from_area(area: dict[str, Any] | None) -> str:
+    """Classify a destination area from its record (``cortical_subtype``, ``subunit_id``)."""
+    if not isinstance(area, dict) or area.get("cortical_subtype") != "opse":
         return DEST_KIND_CUSTOM
-    decoded = decode_cortical_id_interpretation(str(cortical_id).strip())
-    if not decoded.get("ok"):
-        return DEST_KIND_CUSTOM
-    subtype = str(decoded.get("subtype_4char") or "")
-    if subtype != "opse":
-        return DEST_KIND_CUSTOM
-    subunit = int(decoded.get("cortical_subunit_index") or 0)
+    subunit = area.get("subunit_id")
     if subunit == 1:
         return DEST_KIND_POS_SERVO_INC
     if subunit == 2:

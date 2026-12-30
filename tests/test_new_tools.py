@@ -855,10 +855,6 @@ class TestAgentJointMap:
                                                     "type": "String",
                                                     "value": "rect_abd_l",
                                                 },
-                                                "bundle_id": {
-                                                    "type": "String",
-                                                    "value": "ungrouped",
-                                                },
                                             },
                                         },
                                     ],
@@ -891,6 +887,8 @@ class TestAgentJointMap:
         assert result["joints"][0]["actuator_name"] == "IL_L1_l"
         assert "driven_joint" not in result["joints"][0]
         assert result["channel_kind_counts"] == {"muscle": 2}
+        # The second one has no bundle_id, so it takes the unit's name
+        assert [j["bundle_id"] for j in result["joints"]] == ["ungrouped", "ungrouped"]
 
 
 class TestMotorGroupSummary:
@@ -977,7 +975,7 @@ class TestMotorGroupSummary:
         )
         result = await mock_client.explain_cortical_area_naming("b3BzZREBAAA=")
         assert result["naming_cause"]
-        assert result["id_layout"]["cortical_subunit_index"] == 1
+        assert result["area"]["subunit_id"] == 1
         assert result["matching_groups"][0]["agent_name"] == "myosuite_scene_muscl"
 
 
@@ -1008,6 +1006,35 @@ class TestGenomeEditing:
 
         assert result["message"] == "Created 1 cortical areas"
         assert "cortical_id" in result
+        body = mock_client._client.post.call_args.kwargs["json"]
+        assert body["cortical_name"] == "fl_hip"
+
+    @pytest.mark.asyncio
+    async def test_create_cortical_area_opu_blank_name_uses_default(self, mock_client):
+        """A blank name is not sent, so FEAGI names the area."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "message": "Created 1 cortical areas",
+            "cortical_id": "b3BzZQEAAAA=",
+        }
+        mock_client._client.post.return_value = mock_response
+
+        result = await mock_client.create_cortical_area(
+            name="  ",
+            cortical_type="OPU",
+            dimensions=[3, 1, 10],
+            position=[800, 400, -30],
+            device_count=3,
+            properties={"grp_id": 0},
+            cortical_id="omot",
+            data_type_configs_by_subunit={"0": 256},
+        )
+
+        assert result["message"] == "Created 1 cortical areas"
+        assert "cortical_id" in result
+        body = mock_client._client.post.call_args.kwargs["json"]
+        assert "cortical_name" not in body
 
     @pytest.mark.asyncio
     async def test_create_cortical_area_custom(self, mock_client):
@@ -1093,16 +1120,19 @@ class TestGenomeEditing:
         )
 
         assert result["cortical_id"] == "bVRTRkVfc2I="
-        posted = mock_client._client.post.call_args.kwargs["json"]
+        posted = mock_client._client.post.call_args_list[0].kwargs["json"]
         assert posted["cortical_type"] == "memory"
         assert posted["sub_group_id"] == "MEMORY"
 
     @pytest.mark.asyncio
     async def test_create_memory_area_rejects_custom_id(self, mock_client):
-        """A custom id means FEAGI did not create a memory area."""
+        """A record that does not say MEMORY means FEAGI did not create a memory area."""
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = {"cortical_id": "Y1RpbWVzZTc="}
+        mock_response.json.return_value = {
+            "cortical_id": "Y1RpbWVzZTc=",
+            "cortical_group": "CUSTOM",
+        }
         mock_client._client.post.return_value = mock_response
         mock_client.get_regions_members = AsyncMock(
             return_value={"region-1": {"title": "Time Series Feature Extractor"}}
@@ -1422,8 +1452,10 @@ class TestConnectionManagement:
         assert result["resolution"]["destination_cortical_idx"] == 99
 
     @pytest.mark.asyncio
-    async def test_mapping_diagnostic_resolves_paginated_memory_destination_ids(self, mock_client):
-        """Dynamic memory IDs must come from the memory endpoint, not dense neurons."""
+    async def test_mapping_diagnostic_matches_memory_targets_from_the_incoming_listing(
+        self, mock_client
+    ):
+        """Memory targets resolve from the incoming listing, not a neuron-id page."""
         mock_client.get_cortical_mapping = AsyncMock(
             return_value={
                 "rules": [
@@ -1444,7 +1476,7 @@ class TestConnectionManagement:
         )
         mock_client.list_area_synapses = AsyncMock(
             side_effect=lambda _area, direction="outgoing", **_kw: (
-                {"synapses": []}
+                {"synapses": [{"source_neuron_id": 50000001, "target_neuron_id": 50000002}]}
                 if direction == "incoming"
                 else {
                     "synapses": [
@@ -1460,10 +1492,7 @@ class TestConnectionManagement:
             )
         )
         mock_client.list_memory_neurons = AsyncMock(
-            side_effect=[
-                {"memory_neuron_ids": [50000001], "has_more": True},
-                {"memory_neuron_ids": [50000002], "has_more": False},
-            ]
+            return_value={"total_memory_neuron_ids": 2, "has_more": True}
         )
 
         result = await mock_client.get_mapping_plasticity_diagnostics("memory_src", "memory_dst")
@@ -1476,7 +1505,7 @@ class TestConnectionManagement:
         assert sample["target_identity_source"] == "destination_neuron_membership"
         assert result["resolution"]["destination_neuron_count"] == 2
         assert result["resolution"]["destination_is_memory_area"] is True
-        assert mock_client.list_memory_neurons.await_count == 2
+        assert mock_client.list_memory_neurons.await_count == 1
         mock_client._client.get.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1509,7 +1538,7 @@ class TestConnectionManagement:
             )
         )
         mock_client.list_memory_neurons = AsyncMock(
-            return_value={"memory_neuron_ids": [50000064], "has_more": False}
+            return_value={"total_memory_neuron_ids": 1, "has_more": False}
         )
 
         result = await mock_client.get_mapping_plasticity_diagnostics("mem_src", "mem_dst")
@@ -1581,7 +1610,7 @@ class TestMemoryNeuronTools:
         result = await server.list_memory_neurons("memory_area", page=2, page_size=10)
 
         assert result["memory_neuron_ids"] == [50000001]
-        list_memory_neurons.assert_awaited_once_with("memory_area", 2, 10, False)
+        list_memory_neurons.assert_awaited_once_with("memory_area", 2, 10)
 
     @pytest.mark.asyncio
     async def test_server_inspect_memory_neuron_tool(self, monkeypatch):
@@ -1593,10 +1622,10 @@ class TestMemoryNeuronTools:
         )
         monkeypatch.setattr(server.feagi, "inspect_memory_neuron", inspect_memory_neuron)
 
-        result = await server.inspect_memory_neuron(50000001)
+        result = await server.inspect_memory_neuron("memory_area", 7)
 
         assert result["is_longterm_memory"] is True
-        inspect_memory_neuron.assert_awaited_once_with(50000001)
+        inspect_memory_neuron.assert_awaited_once_with("memory_area", 7, 0)
 
 
 class TestFilteredLists:
@@ -2466,6 +2495,166 @@ class TestLoadGenomeFromFileTool:
         assert called["uploaded"] is False
 
 
+class TestLoadGenomeTimeoutPostCheck:
+    """Upload request times out client-side; success depends on the health post-check."""
+
+    @staticmethod
+    def _setup(monkeypatch, tmp_path, healths):
+        from feagi_mcp import server
+
+        genome_file = tmp_path / "g.genome"
+        genome_file.write_text(json.dumps({"blueprint": {"a": {}}}), encoding="utf-8")
+
+        async def fake_upload(_data):
+            return {"error": "ReadTimeout", "success": False, "client_timeout": True}
+
+        seq = iter(healths)
+
+        async def fake_health():
+            return next(seq)
+
+        async def no_sleep(_s):
+            return None
+
+        monkeypatch.setattr(server.feagi, "upload_genome", fake_upload)
+        monkeypatch.setattr(server.feagi, "health_check", fake_health)
+        monkeypatch.setattr(server.asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(server.config, "genome_upload_confirm_timeout_seconds", 0.0)
+        return server, genome_file
+
+    @pytest.mark.asyncio
+    async def test_timeout_then_ready_is_success(self, monkeypatch, tmp_path):
+        ready = {
+            "genome_num": 2,
+            "status": "ok",
+            "brain_readiness": True,
+            "burst_engine": True,
+            "cortical_area_count": 5,
+            "genome_validity": True,
+        }
+        server, f = self._setup(monkeypatch, tmp_path, [{**ready, "genome_num": 1}, ready])
+        result = await server.load_genome_from_file(str(f))
+        assert result["success"] is True
+        assert result["upload_timed_out"] is True
+        assert result["confirmed_by_post_check"] is True
+        assert result["post_check"]["burst_engine_running"] is True
+        assert result["post_check"]["genome_num_before"] == 1
+        assert result["post_check"]["genome_num_after"] == 2
+
+    @pytest.mark.asyncio
+    async def test_timeout_ready_but_genome_num_unchanged_is_failure(self, monkeypatch, tmp_path):
+        ready = {
+            "status": "ok",
+            "brain_readiness": True,
+            "burst_engine": True,
+            "cortical_area_count": 5,
+            "genome_validity": True,
+            "genome_num": 1,
+        }
+        server, f = self._setup(monkeypatch, tmp_path, [ready, ready])
+        result = await server.load_genome_from_file(str(f))
+        assert result["success"] is False
+        assert result["post_check"]["genome_change_verified"] is True
+
+    @pytest.mark.asyncio
+    async def test_timeout_never_ready_is_failure(self, monkeypatch, tmp_path):
+        stopped = {
+            "status": "ok",
+            "brain_readiness": False,
+            "burst_engine": False,
+            "cortical_area_count": 5,
+            "genome_validity": True,
+        }
+        server, f = self._setup(monkeypatch, tmp_path, [stopped, stopped])
+        result = await server.load_genome_from_file(str(f))
+        assert result["success"] is False
+        assert result["confirmed_by_post_check"] is False
+        assert "not_confirmed" in result["error"]
+        assert result["post_check"]["burst_engine_running"] is False
+
+
+class TestUploadConnectomeTimeoutPostCheck:
+    """upload_connectome mirrors upload_genome's timeout confirmation."""
+
+    READY = {
+        "genome_num": 2,
+        "status": "ok",
+        "brain_readiness": True,
+        "burst_engine": True,
+        "cortical_area_count": 5,
+        "genome_validity": True,
+    }
+
+    @staticmethod
+    def _setup(monkeypatch, upload_result, healths):
+        from feagi_mcp import server
+
+        async def fake_upload(_path):
+            return upload_result
+
+        seq = iter(healths)
+        calls = {"health": 0}
+
+        async def fake_health():
+            calls["health"] += 1
+            return next(seq)
+
+        async def no_sleep(_s):
+            return None
+
+        monkeypatch.setattr(server.feagi, "upload_connectome", fake_upload)
+        monkeypatch.setattr(server.feagi, "health_check", fake_health)
+        monkeypatch.setattr(server.asyncio, "sleep", no_sleep)
+        monkeypatch.setattr(server.config, "genome_upload_confirm_timeout_seconds", 0.0)
+        return server, calls
+
+    TIMEOUT = {"error": "ReadTimeout", "success": False, "client_timeout": True}
+
+    @pytest.mark.asyncio
+    async def test_timeout_then_ready_is_success(self, monkeypatch):
+        server, _ = self._setup(
+            monkeypatch, self.TIMEOUT, [{**self.READY, "genome_num": 1}, self.READY]
+        )
+        result = await server.upload_connectome("/x.connectome")
+        assert result["success"] is True
+        assert result["upload_timed_out"] is True
+        assert result["confirmed_by_post_check"] is True
+        assert "error" not in result
+        assert len(json.dumps(result)) < 2048
+
+    @pytest.mark.asyncio
+    async def test_timeout_genome_num_unchanged_is_failure(self, monkeypatch):
+        ready = {**self.READY, "genome_num": 1}
+        server, _ = self._setup(monkeypatch, self.TIMEOUT, [ready, ready])
+        result = await server.upload_connectome("/x.connectome")
+        assert result["success"] is False
+        assert result["confirmed_by_post_check"] is False
+        assert "not_confirmed" in result["error"]
+        assert len(json.dumps(result)) < 2048
+
+    @pytest.mark.asyncio
+    async def test_ok_response_is_success_without_post_check(self, monkeypatch):
+        server, calls = self._setup(
+            monkeypatch, {"message": "Connectome imported successfully"}, [self.READY]
+        )
+        result = await server.upload_connectome("/x.connectome")
+        assert result["success"] is True
+        assert "post_check" not in result
+        assert calls["health"] == 1  # pre-read only
+        assert len(json.dumps(result)) < 2048
+
+    @pytest.mark.asyncio
+    async def test_http_500_is_failure(self, monkeypatch):
+        server, _ = self._setup(
+            monkeypatch,
+            {"error": "HTTP 500", "message": "boom", "success": False},
+            [self.READY],
+        )
+        result = await server.upload_connectome("/x.connectome")
+        assert result["success"] is False
+        assert "post_check" not in result
+
+
 class TestGetAgentConnectionEndpointsTool:
     """MCP tool that surfaces ZMQ endpoints + burst rate for the remote runtime."""
 
@@ -2840,18 +3029,19 @@ class TestCreateCorticalAreaPlacement:
 
 
 class TestCreateIoAreaForUnit:
-    """Gap 2: the canonical id is derived and verified against the server-assigned id."""
+    """Gap 2: the unit area is created and its id is taken from FEAGI."""
 
     @pytest.mark.asyncio
-    async def test_computes_and_verifies_count_input_id(self, mock_client):
+    async def test_takes_the_count_input_id_from_the_reply(self, mock_client):
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_response.json.return_value = {
-            "cortical_id": "aWNudAEAAAA=",
-            "areas": [{"cortical_id": "aWNudAEAAAA=", "coordinates_3d": [160, 0, -30]}],
+            "cortical_id": "AfvvvwAQg_4=",
+            "areas": [{"cortical_id": "AfvvvwAQg_4=", "subunit_id": 0, "extra": "x" * 30_000}],
         }
         mock_client._client.post.return_value = mock_response
 
+        mock_client.update_cortical_area = AsyncMock(return_value={"success": True})
         result = await mock_client.create_io_area_for_unit(
             name="Iris_Count_Input",
             subtype="icnt",
@@ -2859,9 +3049,8 @@ class TestCreateIoAreaForUnit:
             depth=10,
         )
 
-        assert result["computed_cortical_id"] == "aWNudAEAAAA="
-        assert result["assigned_cortical_id"] == "aWNudAEAAAA="
-        assert result["verified"] is True
+        assert result["cortical_id"] == "AfvvvwAQg_4="
+        assert len(json.dumps(result)) < 20_000
         assert result["config_flag"] == 1
         assert result["cortical_type"] == "IPU"
 
@@ -2869,7 +3058,10 @@ class TestCreateIoAreaForUnit:
     async def test_height_sets_per_device_y_extent(self, mock_client):
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = {"cortical_id": "aWltZwAJAAA="}
+        mock_response.json.return_value = {
+            "cortical_id": "AfvvvwAQg_4=",
+            "areas": [{"cortical_id": "AfvvvwAQg_4=", "subunit_id": 0}],
+        }
         mock_client._client.post.return_value = mock_response
 
         await mock_client.create_io_area_for_unit(
@@ -2893,7 +3085,7 @@ class TestCreateIoAreaForUnit:
             channels=3,
             depth=10,
         )
-        assert result["error"] == "invalid_io_cortical_id"
+        assert result["error"] == "invalid_io_unit"
         mock_client._client.post.assert_not_awaited()
 
 
@@ -3188,3 +3380,138 @@ class TestMoveIoAreaGroups:
         mock_client._client.post.return_value = MagicMock(status_code=404, text="")
         result = await mock_client.move_io_area_groups([{"cortical_id": "A", "group_id": 2}])
         assert "does not support move_groups yet" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_read_io_area_fields_fills_the_percentage_kind_from_the_template() -> None:
+    client = FeagiClient()
+    client.fetch_cortical_area_properties = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "cortical_group": "OPU",
+            "cortical_subtype": "omot",
+            "unit_id": 1,
+            "subunit_id": 0,
+            "coding_signage": "Percentage Signed",
+            "encoding_type": "Absolute",
+            "encoding_format": "Linear",
+        }
+    )
+    client.get_cortical_template = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "omot": {"subunits": {"0": {"supported_data_types": [{"variant": "SignedPercentage"}]}}}
+        }
+    )
+    out = await client.read_io_area_fields("AfvvvwAQg_4=")
+    assert out["kind"] == "SignedPercentage" and out["cortical_unit_index"] == 1
+    assert len(json.dumps(out)) < 20_000
+
+
+@pytest.mark.asyncio
+async def test_read_io_area_fields_passes_a_refusal_through() -> None:
+    client = FeagiClient()
+    client.fetch_cortical_area_properties = AsyncMock(  # type: ignore[method-assign]
+        return_value={"error": "HTTP 400", "message": "CorticalAreaNotFound"}
+    )
+    out = await client.read_io_area_fields("AfvvvwAQg_4=")
+    assert out["ok"] is False and out["message"] == "CorticalAreaNotFound"
+
+
+@pytest.mark.asyncio
+async def test_unit_create_sends_the_coding_without_subunit_bits() -> None:
+    client = FeagiClient()
+    client.create_cortical_area = AsyncMock(  # type: ignore[method-assign]
+        return_value={"error": "stop here"}
+    )
+    out = await client.create_io_area_for_unit(
+        name="servo",
+        subtype="opse",
+        channels=1,
+        depth=20,
+        framing="incremental",
+        subunit_index=1,
+    )
+    sent = client.create_cortical_area.call_args.kwargs["data_type_configs_by_subunit"]
+    assert sent == {"1": 1 | (1 << 8)} and out["error"] == "create_failed"
+
+
+@pytest.mark.asyncio
+async def test_unit_area_that_already_exists_is_found_by_its_unit_fields() -> None:
+    client = FeagiClient()
+    client.create_cortical_area = AsyncMock(  # type: ignore[method-assign]
+        return_value={"cortical_id": "", "areas": []}
+    )
+    base = {"cortical_group": "IPU", "cortical_subtype": "icnt", "subunit_id": 0}
+    client.list_cortical_areas = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            {**base, "cortical_id": "AkKxqwAQg_4=", "unit_id": 0},
+            {**base, "cortical_id": "AfvvvwAQg_4=", "unit_id": 2},
+        ]
+    )
+    client.update_cortical_area = AsyncMock(return_value={})  # type: ignore[method-assign]
+    out = await client.create_io_area_for_unit(
+        name="count", subtype="icnt", channels=3, depth=1, unit_index=2
+    )
+    assert out["cortical_id"] == "AfvvvwAQg_4="
+
+
+@pytest.mark.asyncio
+async def test_delete_modulator_force_unsubscribes_every_user_first() -> None:
+    client = FeagiClient()
+    calls: list[tuple[Any, ...]] = []
+
+    def step(name: str, reply: dict[str, Any]) -> AsyncMock:
+        async def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append((name, *args, kwargs.get("params")))
+            return reply
+
+        return AsyncMock(side_effect=run)
+
+    client.modulator_usage = step(  # type: ignore[method-assign]
+        "usage",
+        {"areas": ["a1"], "mappings": [{"src": "s", "dst": "d"}, {"src": "s", "dst": "d"}]},
+    )
+    client.unsubscribe_area_modulator = step("area", {})  # type: ignore[method-assign]
+    client.unsubscribe_mapping_modulator = step("mapping", {})  # type: ignore[method-assign]
+    client._modulator_request = step("delete", {"message": "deleted"})  # type: ignore[method-assign]
+
+    out = await client.delete_modulator("m1", force=True)
+
+    assert [c[0] for c in calls] == ["usage", "area", "mapping", "delete"]
+    assert calls[-1][-1] == {"modulator_id": "m1"}
+    assert out["unsubscribed"] == {"areas": 1, "mappings": 1}
+
+
+@pytest.mark.asyncio
+async def test_delete_modulator_stops_when_an_unsubscribe_fails() -> None:
+    client = FeagiClient()
+    client.modulator_usage = AsyncMock(  # type: ignore[method-assign]
+        return_value={"areas": ["a1", "a2"], "mappings": []}
+    )
+    client.unsubscribe_area_modulator = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[{}, {"error": "HTTP 400"}]
+    )
+    client._modulator_request = AsyncMock()  # type: ignore[method-assign]
+    out = await client.delete_modulator("m1", force=True)
+    assert out["error"] == "modulator_not_deleted"
+    assert out["already_unsubscribed"]["areas"] == ["a1"]
+    client._modulator_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_mapping_is_the_error_of_build_reflex_mapping() -> None:
+    client = FeagiClient()
+    client.fetch_cortical_area_properties = AsyncMock(return_value={})  # type: ignore[method-assign]
+    client.create_morphology = AsyncMock(return_value={"success": True})  # type: ignore[method-assign]
+    client.get_cortical_mapping = AsyncMock(return_value={"rules": []})  # type: ignore[method-assign]
+    refusal = {"error": "HTTP 400", "message": "morphology_scalar must be [1, 1, 1]"}
+    client.update_cortical_mapping = AsyncMock(return_value=refusal)  # type: ignore[method-assign]
+    out = await client.build_reflex_mapping(
+        src_area_id="src",
+        dst_area_id="dst",
+        morphology_name="reflex",
+        voxel_mappings=[{"src": [0, 0, 0], "dst": [0, 0, 0]}],
+        postsynaptic_current_multiplier=1,
+        morphology_scalar=[2, 1, 1],
+    )
+    assert out["error"] == "HTTP 400" and out["message"] == refusal["message"]
+    assert len(json.dumps(out)) < 20_000

@@ -142,12 +142,14 @@ async def watch_weights(
     while True:
         t0 = clock()
         payload = await diagnose()
-        if isinstance(payload, dict) and not payload.get("error"):
+        if isinstance(payload, dict) and not _read_error(payload):
             point = weight_sample(payload, cap)
             point["t"] = round(t0 - start, 3)
             series.append(point)
         else:
-            errors.append({"t": round(t0 - start, 3), "error": payload})
+            failed = isinstance(payload, dict) and not payload.get("error")
+            error = _read_error(payload) if failed else payload
+            errors.append({"t": round(t0 - start, 3), "error": error})
         if max_samples is not None and len(series) + len(errors) >= max_samples:
             break
         if clock() - start + interval > duration:
@@ -174,7 +176,17 @@ async def watch_weights(
     }
 
 
+def _read_error(diag: Any) -> Any:
+    """Why the weights of a diagnostics payload could not be read, or ``None``."""
+    if not isinstance(diag, dict):
+        return diag
+    return diag.get("error") or diag.get("synapse_fetch_error")
+
+
 def _stats(diag: dict[str, Any]) -> dict[str, Any]:
+    error = _read_error(diag)
+    if error:
+        return {"error": "weights_unread", "details": error}
     scan, stats, sample = _scan_parts(diag)
     weights = sorted(
         {
@@ -226,8 +238,9 @@ async def freeze_mapping(client: Any, src: str, dst: str, frozen: bool) -> dict[
         "frozen": read.get("frozen"),
         "weights_before": before,
         "weights_after": after,
-        "weights_preserved": before.get("count") == after.get("count")
-        and before.get("avg") == after.get("avg"),
+        "weights_preserved": None
+        if "error" in before or "error" in after
+        else before.get("count") == after.get("count") and before.get("avg") == after.get("avg"),
         "method": "PUT /v1/cortical_mapping/plasticity_frozen, read back with GET; "
         "rules are not rewritten.",
     }
@@ -297,16 +310,20 @@ async def reset_mapping(client: Any, src: str, dst: str) -> dict[str, Any]:
         src, dst, sample_limit=FULL_SAMPLE_LIMIT
     )
     before, after = _stats(before_diag), _stats(after_diag)
-    before_uniform = before["unique_weight_count_in_sample"] <= 1
-    after_uniform = after["unique_weight_count_in_sample"] == 1
-    changed = before.get("avg") != after.get("avg") or before.get("max") != after.get("max")
+    reset: bool | None = None
+    changed: bool | None = None
+    if "error" not in before and "error" not in after:
+        before_uniform = before["unique_weight_count_in_sample"] <= 1
+        after_uniform = after["unique_weight_count_in_sample"] == 1
+        changed = before.get("avg") != after.get("avg") or before.get("max") != after.get("max")
+        reset = after_uniform and (changed or before_uniform)
     return {
         "src_area": src,
         "dst_area": dst,
         "rules_reapplied": len(rules),
         "weights_before": before,
         "weights_after": after,
-        "weights_reset": after_uniform and (changed or before_uniform),
+        "weights_reset": reset,
         "weights_changed": changed,
         "method": "DELETE /v1/cortical_mapping/mapping, then PUT mapping_properties with the "
         "same rules. FEAGI keeps the weight of an existing neuron pair (verified), so "

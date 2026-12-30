@@ -46,8 +46,8 @@ or mappings, or replacing mapping rules.
 
 - `save_genome_to_filesystem(file_path, genome_title)` saves the running genome the same way
   Brain Visualizer does. Without `file_path`, FEAGI uses its genome directory.
-- `download_genome()` returns the full genome JSON. It is large; only fetch it when you need
-  to read or transform the whole document.
+- `download_genome()` writes the genome to a `.genome` file and returns its path: FEAGI's own
+  file format can't be read here. A FEAGI that sends JSON gets the whole document back inline.
 - `download_region_genome(region_id)` exports one circuit as a self-contained genome (only the morphologies its mappings reference, plus those of mappings entering it from outside; `prune_morphologies=False` returns FEAGI's full list; `file_path=...` writes the export to disk and returns the path, byte count and an area/morphology/region summary instead of ~25 KB inline, ready for `validate_genome(file_path=...)`). Mappings that ENTER the region from outside live in their source areas and are cut by the export; the result lists them (`entering_mappings`, or `export_notes.entering_mappings` inline) with morphology, PSC, delay and plastic flag. Re-create them when the region is merged (e.g. a pattern former's `pf_phase_*` rules from a CPG in another region)
   (mappings leaving the region are dropped), ready to share or merge elsewhere.
 - `download_connectome()` saves the connectome to disk and returns its `file_path`.
