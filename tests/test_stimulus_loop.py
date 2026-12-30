@@ -305,8 +305,7 @@ async def test_ten_thousand_voxels_go_out_on_time() -> None:
     stimuli = StimulusLoop(feagi)
     voxels = [[x, y, 0] for x in range(100) for y in range(100)]
     stimulus = await stimuli.add([Entry(0, {AREA: voxels + voxels[:5]})], period=1, repeats=10)
-    async with asyncio.timeout(20):
-        await _until_ended(stimuli)
+    await asyncio.wait_for(_until_ended(stimuli), 20)
     assert (stimulus.ended, len(feagi.calls)) == ("finished", 10)
     assert len(feagi.calls[0][1][AREA]) == 10_000
     await stimuli.close()

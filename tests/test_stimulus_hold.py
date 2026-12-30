@@ -90,9 +90,11 @@ async def client(fake: FakeFeagi) -> AsyncIterator[FeagiClient]:
 
 
 async def _ended(client: FeagiClient) -> None:
-    async with asyncio.timeout(5):
+    async def poll() -> None:
         while (await client.get_stimulus_schedule())["schedules"]:
             await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), 5)
 
 
 def _entry(offset: int = 0, x: int = 0, potential: float | None = None) -> dict[str, Any]:
